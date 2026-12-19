@@ -178,6 +178,12 @@ pub fn tidy(v: f32) -> f64 {
 
 /// `yyyy-MM-dd HH:mm:ss` in UTC, now.
 pub fn timestamp() -> String {
+    let [y, m, d, h, mi, sec] = now_utc();
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{sec:02}")
+}
+
+/// Now in UTC as year, month, day, hour, minute, second.
+pub fn now_utc() -> [u32; 6] {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -193,12 +199,14 @@ pub fn timestamp() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
+    [
+        y as u32,
+        m as u32,
+        d as u32,
+        (rem / 3600) as u32,
+        (rem % 3600 / 60) as u32,
+        (rem % 60) as u32,
+    ]
 }
 
 /// Minutes since 1970, as CTB stores modification times.

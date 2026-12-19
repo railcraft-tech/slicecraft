@@ -60,7 +60,15 @@ pub(crate) fn read_raw(path: &Path) -> Result<Package> {
                 .with_context(|| format!("in {}", path.display()))?;
             Ok(Package {
                 scene: Scene {
-                    objects: vec![Object::from_mesh(stem(path), mesh)],
+                    objects: vec![{
+                        // As the slicers name them: the object after the
+                        // file, the part after the file with its extension.
+                        let mut o = Object::from_mesh(stem(path), mesh);
+                        if let Some(file) = path.file_name() {
+                            o.parts[0].name = file.to_string_lossy().into_owned();
+                        }
+                        o
+                    }],
                     ..Scene::default()
                 },
                 ..Package::default()
@@ -76,6 +84,7 @@ pub(crate) fn read_raw(path: &Path) -> Result<Package> {
 /// as it was. STL gets the solid parts only.
 pub fn write_package(package: &Package, layout: Layout, path: &Path) -> Result<()> {
     let format = MeshFormat::of_path(path)?;
+    create_parent(path)?;
     let temp = temp_beside(path);
     let result = (|| {
         let file =
@@ -92,6 +101,15 @@ pub fn write_package(package: &Package, layout: Layout, path: &Path) -> Result<(
         let _ = std::fs::remove_file(&temp);
     }
     result
+}
+
+/// Make the folder `path` goes in, when it is missing.
+pub fn create_parent(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot make {}", parent.display()))?;
+    }
+    Ok(())
 }
 
 /// A temporary name in the same directory, so the rename stays on one disk.

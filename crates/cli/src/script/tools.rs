@@ -67,6 +67,18 @@ fn call(
     for line in outcome.notes.lines() {
         session.note(&format!("[{}] {line}", tool.name));
     }
+    // Warnings live in the data a script gets; the log shows them too, as
+    // the CLI and MCP reports do.
+    if let Product::Data { value, .. } = &outcome.product {
+        for w in value["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            session.note(&format!("[{}] warning: {w}", tool.name));
+        }
+    }
     convert::into_script(session, outcome.product).map_err(fail)
 }
 

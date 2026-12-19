@@ -49,10 +49,14 @@ slicecraft fdm paint p3.3mf -o p4.3mf --object Lid --slot 3 --z 10-12 --subdivid
 ```
 
 - `fdm info` shows the key settings (nozzle, layer height, walls, infill, supports, prime tower, ironing, bed), every object and part with its slot, type, and overrides, painted triangles, and warnings. `--diff` lists the settings that differ from another project.
-- `fdm settings` keeps objects, parts, slots, types, paint, and overrides, and replaces or changes the settings.
-- `fdm edit` targets are `OBJECT` or `OBJECT/PART` by index or name. Renames apply first; other targets may use old or new names. Added parts stay where they are on the plate. Removals apply last.
+- `fdm settings` keeps objects, parts, slots, types, paint, and overrides, and replaces or changes the settings. Stock presets replace every setting; `--keep enable_support support_type` carries chosen ones over. Filament presets that came inside the project but are not installed in the slicer fall back to the stock preset for their material, with a warning.
+- `fdm edit` targets are `OBJECT` or `OBJECT/PART` by index or name. Renames apply first; other targets may use old or new names. Removals apply last.
+- `--add OBJECT+=FILE` takes the file in the frame of the object's own source file, so an inlay exported with the body lands in place wherever the object was arranged; `--frame plate` takes plate coordinates instead. Part groups in `fdm project` do the same in one call.
+- `--set` per object or part takes process settings only; printer and filament settings (nozzle, temperatures, filament keys) are refused there and belong in `fdm settings --set`.
 - Painting uses the slicers' own colour-painting code; triangles crossing a band edge are split in the paint code down to `--subdivide` mm, never in the mesh.
 - `mesh render` draws a project in its filament colours.
+
+Export one part, a support blocker for example, with `slicecraft mesh convert project.3mf -o blocker.stl --part 1/2` (`--frame object` for its source file's coordinates). An STL holds printed parts only: with none, `mesh convert` refuses instead of writing an empty file; `--parts all` includes modifiers and blockers.
 
 Every write renders new plate pictures in slot colours, drops G-code made from the old geometry, and notes `Replaced <path>` when the output existed.
 
@@ -62,7 +66,7 @@ Every write renders new plate pictures in slot colours, drops G-code made from t
 slicecraft fdm slice enclosure.3mf -o enclosure.gcode
 ```
 
-Runs the installed slicer headless (`SLICECRAFT_SLICER` names the binary if it is not `elegoo-slicer` or `orca-slicer` on `PATH`), adds the 144 x 144 thumbnail the printer shows, and reports print time, layers, filament per slot in grams and metres, filament changes, and the slicer's warnings (floating regions, for example). A refused plate gives the slicer's reason.
+Checks the plate first: an object off the bed, or nothing printed, is refused with the objects named, before the slicer runs. Then it runs the installed slicer headless (`SLICECRAFT_SLICER` names the binary if it is not `elegoo-slicer` or `orca-slicer` on `PATH`), adds the 144 x 144 thumbnail the printer shows, and reports print time, layers, filament per slot in grams and metres, filament changes, and the slicer's warnings (floating regions, for example). A refused plate gives the slicer's reason.
 
 ## Thumbnails for G-code sliced elsewhere
 

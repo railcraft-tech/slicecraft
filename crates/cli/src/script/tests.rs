@@ -216,3 +216,26 @@ fn tool_functions_carry_their_docs_in_the_rhai_metadata() {
     assert!(doc.contains("`input` (string, required)"), "{doc}");
     assert!(doc.contains("Returns: SliceReport"), "{doc}");
 }
+
+#[test]
+fn tool_warnings_reach_the_log() {
+    let dir = crate::commands::output::ScratchDir::new("script-warnings");
+    // An inlay alone floats: fdm_project warns, and the script's log says so.
+    let mut stl = Vec::new();
+    slicecraft_formats::stl::write(
+        &slicecraft_domain::mesh::Mesh::cuboid([0.0, 0.0, 5.0], [10.0, 10.0, 6.0]),
+        &mut stl,
+    )
+    .unwrap();
+    std::fs::write(dir.join("inlay.stl"), stl).unwrap();
+    let out = eval(
+        &dir,
+        r#"fdm_project(#{ input: ["inlay.stl@1"], output: "p.3mf", arrange: false })"#,
+    );
+    assert_eq!(out.code, 0, "{}", out.notes);
+    assert!(
+        out.notes.contains("[fdm_project] warning:"),
+        "{}",
+        out.notes
+    );
+}

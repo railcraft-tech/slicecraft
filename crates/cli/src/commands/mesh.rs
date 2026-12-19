@@ -49,6 +49,15 @@ pub struct ConvertArgs {
     /// The new file, .stl or .3mf.
     #[arg(short, long)]
     pub output: PathBuf,
+    /// Only this object or part, OBJECT or OBJECT/PART by index or name, whatever its type.
+    #[arg(long)]
+    pub part: Option<String>,
+    /// Coordinates of a part written alone: plate (default) or object, its object's source file.
+    #[arg(long)]
+    pub frame: Option<String>,
+    /// printed (default: STL gets printed parts only) or all (modifiers and blockers too).
+    #[arg(long)]
+    pub parts: Option<String>,
 }
 
 #[derive(Debug, Clone, Args, Deserialize)]
@@ -172,13 +181,122 @@ pub fn transform(cwd: &Path, args: &TransformArgs) -> Outcome {
 }
 
 pub fn convert(cwd: &Path, args: &ConvertArgs) -> Outcome {
-    transform(
-        cwd,
-        &TransformArgs {
-            input: args.input.clone(),
-            output: args.output.clone(),
-            step: Vec::new(),
-        },
+    Outcome::from_result((|| {
+        use slicecraft_application::fdm::edit::{self, Frame};
+        use slicecraft_domain::scene::{Object, PartKind, Scene};
+        use slicecraft_formats::mesh_file::{self, MeshFormat};
+        let input = place(cwd, &args.input);
+        let output = place(cwd, &args.output);
+        super::output::refuse_overwrite(&output, &[&input])?;
+        let out_format = MeshFormat::of_path(&output)?;
+        let all = match args.parts.as_deref().unwrap_or("printed") {
+            "printed" => false,
+            "all" => true,
+            other => bail!("parts '{other}': use printed or all"),
+        };
+        let mut project = if MeshFormat::of_path(&input)? == MeshFormat::ThreeMf {
+            slicecraft_formats::orca::read(&input)?
+        } else {
+            slicecraft_formats::orca::Project {
+                package: mesh_file::read_package(&input)?,
+                ..Default::default()
+            }
+        };
+        if let Some(spec) = &args.part {
+            // One object or part, alone, as a plain mesh of any type.
+            let scene = &project.package.scene;
+            let target = edit::target(scene, spec)?;
+            let o = &scene.objects[target.object];
+            let frame = Frame::parse(args.frame.as_deref().unwrap_or("plate"))?;
+            let to = match frame {
+                Frame::Plate => o.transform,
+                Frame::Object => edit::source_frame(o)
+                    .inverse()
+                    .context("the object's source frame cannot be undone")?,
+            };
+            let picked: Vec<_> = o
+                .parts
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| target.part.is_none_or(|p| p == *k))
+                .map(|(_, p)| {
+                    let mut p = p.clone();
+                    // Part to object, then object to plate or to its source file.
+                    p.transform = p.transform.then(&to);
+                    p.kind = PartKind::Normal;
+                    p
+                })
+                .collect();
+            let name = match target.part {
+                Some(k) => o.parts[k].name.clone(),
+                None => o.name.clone(),
+            };
+            project = slicecraft_formats::orca::Project {
+                package: slicecraft_formats::threemf::Package {
+                    scene: Scene {
+                        objects: vec![Object {
+                            name,
+                            parts: picked,
+                            ..Object::default()
+                        }],
+                        ..Scene::default()
+                    },
+                    ..Default::default()
+                },
+                filaments: project.filaments.clone(),
+                ..Default::default()
+            };
+        } else if all {
+            for p in project
+                .package
+                .scene
+                .objects
+                .iter_mut()
+                .flat_map(|o| o.parts.iter_mut())
+            {
+                p.kind = PartKind::Normal;
+            }
+        }
+        if out_format == MeshFormat::Stl {
+            refuse_empty_stl(&project.package.scene)?;
+        }
+        let note = match out_format {
+            MeshFormat::ThreeMf => super::fdm::write_project(&project, &output)?,
+            MeshFormat::Stl => {
+                let replaced = output.exists();
+                mesh_file::write_package(
+                    &project.package,
+                    slicecraft_formats::threemf::Layout::Single,
+                    &output,
+                )?;
+                written(&output, replaced)
+            }
+        };
+        let report = mesh::report(&project.package.scene);
+        Ok(Outcome::data(serde_json::to_value(&report)?, mesh::report_text(&report)).after(&note))
+    })())
+}
+
+/// An STL holds printed parts only: refuse to write one with none, naming
+/// what there is instead of writing an empty file.
+fn refuse_empty_stl(scene: &slicecraft_domain::scene::Scene) -> Result<()> {
+    if !scene.world_mesh().is_empty() {
+        return Ok(());
+    }
+    let parts: Vec<String> = scene
+        .objects
+        .iter()
+        .enumerate()
+        .flat_map(|(i, o)| {
+            o.parts
+                .iter()
+                .enumerate()
+                .map(move |(k, p)| format!("{i}/{k} {} ({})", p.name, p.kind.orca_name()))
+        })
+        .collect();
+    bail!(
+        "nothing printed to write as STL: the parts are {}. Give parts all, or part with one of them",
+        if parts.is_empty() { "none".into() } else { parts.join(", ") }
     )
 }
 
@@ -224,6 +342,23 @@ pub fn render(cwd: &Path, args: &RenderArgs) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_stl_with_nothing_printed_is_refused() {
+        use slicecraft_domain::mesh::Mesh;
+        use slicecraft_domain::scene::{Object, PartKind, Scene};
+        let mut o = Object::from_mesh("Spod", Mesh::cuboid([0.0; 3], [1.0; 3]));
+        o.parts[0].kind = PartKind::SupportBlocker;
+        let scene = Scene {
+            objects: vec![o],
+            ..Scene::default()
+        };
+        let err = refuse_empty_stl(&scene).unwrap_err().to_string();
+        assert!(err.contains("support_blocker"), "{err}");
+        let mut printed = scene.clone();
+        printed.objects[0].parts[0].kind = PartKind::Normal;
+        assert!(refuse_empty_stl(&printed).is_ok());
+    }
 
     #[test]
     fn steps_parse() {

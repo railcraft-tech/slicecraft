@@ -100,6 +100,10 @@ pub struct SettingsArgs {
     #[arg(long = "set", value_name = "KEY=VALUE")]
     #[serde(default)]
     pub set: Vec<String>,
+    /// Settings to carry over from the project's current settings, for example enable_support.
+    #[arg(long, num_args = 1..)]
+    #[serde(default)]
+    pub keep: Vec<String>,
     /// human or json.
     #[arg(long, value_enum, default_value_t)]
     #[serde(default)]
@@ -153,10 +157,13 @@ pub struct EditArgs {
     #[arg(long)]
     #[serde(default)]
     pub set: Vec<String>,
-    /// OBJECT+=FILE[@SLOT][:TYPE]: add the meshes of a file as parts, where they are.
+    /// OBJECT+=FILE[@SLOT][:TYPE]: add the meshes of a file as parts.
     #[arg(long)]
     #[serde(default)]
     pub add: Vec<String>,
+    /// Coordinates of added files: object (the object's own source file, the default) or plate.
+    #[arg(long)]
+    pub frame: Option<String>,
     /// TARGET: remove an object or a part.
     #[arg(long)]
     #[serde(default)]
@@ -230,6 +237,36 @@ pub struct ThumbnailArgs {
 }
 
 /// The installed slicer, found once per process.
+/// Which keys the installed slicer keeps per process (allowed per object)
+/// and per printer or filament, from its stock CC2 presets.
+fn key_scope() -> Result<Option<edits::KeyScope>> {
+    let Some(slicer) = slicer()? else {
+        return Ok(None);
+    };
+    let machine = match printer::find(printer::DEFAULT_FDM)
+        .map_err(anyhow::Error::msg)?
+        .fdm()
+    {
+        Some(m) => m.clone(),
+        None => return Ok(None),
+    };
+    let nozzle = machine.nozzle(None).map_err(anyhow::Error::msg)?;
+    let keys = |kind, name: &str| -> Vec<String> {
+        slicer
+            .preset(kind, name)
+            .ok()
+            .flatten()
+            .map(|p| p.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let mut plate = keys(PresetKind::Machine, nozzle.printer_preset);
+    plate.extend(keys(PresetKind::Filament, machine.slicer_filament));
+    Ok(Some(edits::KeyScope {
+        process: keys(PresetKind::Process, nozzle.process_preset),
+        plate,
+    }))
+}
+
 pub(crate) fn slicer() -> Result<Option<&'static OrcaSlicer>> {
     static SLICER: OnceLock<Result<Option<OrcaSlicer>, String>> = OnceLock::new();
     match SLICER.get_or_init(|| OrcaSlicer::find().map_err(|e| format!("{e:#}"))) {
@@ -679,10 +716,6 @@ fn build_scene(cwd: &Path, specs: &[ObjectSpec], max_slot: u32) -> Result<Built>
             .find(|p| p.kind.is_solid())
             .and_then(|p| p.filament)
             .or(first.slot);
-        let several = parts.len() > 1;
-        if !several {
-            parts[0].name.clone_from(&name);
-        }
         built.scene.objects.push(Object {
             name,
             parts,
@@ -691,6 +724,15 @@ fn build_scene(cwd: &Path, specs: &[ObjectSpec], max_slot: u32) -> Result<Built>
         });
     }
     Ok(built)
+}
+
+/// The part of the printer's stock filament preset names after `@`, such as
+/// `@ECC2`, which its filament presets share.
+fn filament_suffix(machine: &FdmMachine) -> String {
+    machine
+        .slicer_filament
+        .rsplit_once('@')
+        .map_or(String::new(), |(_, s)| format!("@{s}"))
 }
 
 /// The filament preset for a slot with no preset named: the stock one for
@@ -724,6 +766,8 @@ struct SettingsChoice<'a> {
     nozzle: Option<f64>,
     process: Option<&'a str>,
     filaments: Vec<Filament>,
+    /// The caller named the filaments, so a preset it names must exist.
+    filaments_given: bool,
 }
 
 /// Give `project` slicer settings: from a template, from stock presets, or
@@ -789,12 +833,20 @@ fn apply_settings(
         let process = slicer
             .preset(PresetKind::Process, process_name)?
             .with_context(|| {
-                let near =
-                    slicer.presets(PresetKind::Process, &format!("{} nozzle", nozzle.diameter));
-                format!(
-                    "the slicer has no process preset '{process_name}'. For this nozzle: {}",
-                    near.join("; ")
-                )
+                // Only this printer's presets for this nozzle, closest first.
+                let suffix = nozzle
+                    .process_preset
+                    .rsplit_once('@')
+                    .map_or(String::new(), |(_, s)| format!("@{s}"));
+                let near = usecase::closest(process_name, &slicer.presets(PresetKind::Process, &suffix), 10);
+                match near.first() {
+                    Some(best) => format!(
+                        "the slicer has no process preset '{process_name}'. Did you mean '{best}'? For {}: {}",
+                        nozzle.printer_preset,
+                        near.join("; ")
+                    ),
+                    None => format!("the slicer has no process preset '{process_name}', and none for {}", nozzle.printer_preset),
+                }
             })?;
         let compatible = process
             .get("compatible_printers")
@@ -814,16 +866,43 @@ fn apply_settings(
         );
         let mut filaments = Vec::with_capacity(wanted.len());
         for f in wanted {
-            let name = match &f.preset {
-                Some(p) => p.clone(),
-                None => stock_filament(slicer, machine, &f.material).unwrap_or_else(|| {
+            let stock = |warnings: &mut Vec<String>| {
+                stock_filament(slicer, machine, &f.material).unwrap_or_else(|| {
                     warnings.push(format!(
                         "slot {}: no stock {} preset for this printer; using {}",
                         f.slot, f.material, machine.slicer_filament
                     ));
                     machine.slicer_filament.to_string()
-                }),
+                })
             };
+            let mut name = match &f.preset {
+                Some(p) => p.clone(),
+                None => stock(&mut warnings),
+            };
+            if slicer.preset(PresetKind::Filament, &name)?.is_none() {
+                if choice.filaments_given {
+                    let near = usecase::closest(
+                        &name,
+                        &slicer.presets(PresetKind::Filament, &filament_suffix(machine)),
+                        5,
+                    );
+                    bail!(
+                        "slot {}: the slicer has no filament preset '{name}'{}",
+                        f.slot,
+                        near.first().map_or(String::new(), |b| format!(
+                            ". Did you mean '{b}'? Close: {}",
+                            near.join("; ")
+                        ))
+                    );
+                }
+                // A user preset that came inside the project, not installed here.
+                let fallback = stock(&mut warnings);
+                warnings.push(format!(
+                    "slot {}: '{name}' came with the project but is not installed in the slicer; using the stock {fallback}. Name another as MATERIAL:COLOR:PRESET in filament",
+                    f.slot
+                ));
+                name = fallback;
+            }
             let preset = slicer
                 .preset(PresetKind::Filament, &name)?
                 .with_context(|| {
@@ -978,6 +1057,7 @@ pub fn project(cwd: &Path, args: &ProjectArgs) -> Outcome {
                 nozzle: args.nozzle,
                 process: args.process.as_deref(),
                 filaments,
+                filaments_given: !args.filament.is_empty(),
             },
             keep_own,
         )?;
@@ -1023,6 +1103,7 @@ pub fn settings_cmd(cwd: &Path, args: &SettingsArgs) -> Outcome {
             && args.process.is_none()
             && args.filament.is_empty()
             && args.set.is_empty()
+            && args.keep.is_empty()
         {
             bail!("say what changes: template, nozzle, process, filament, or set");
         }
@@ -1032,6 +1113,13 @@ pub fn settings_cmd(cwd: &Path, args: &SettingsArgs) -> Outcome {
         }
         // Without a template or stock choice, only the filaments change.
         let keep_own = template.is_none() && args.nozzle.is_none() && args.process.is_none();
+        // What to carry over, read before the settings change.
+        let old = orca::config(&project)?.unwrap_or_default();
+        let kept: Vec<(String, Option<serde_json::Value>)> = args
+            .keep
+            .iter()
+            .map(|k| (k.clone(), old.get(k).cloned()))
+            .collect();
         let (source, warnings) = apply_settings(
             &mut project,
             &machine,
@@ -1040,10 +1128,26 @@ pub fn settings_cmd(cwd: &Path, args: &SettingsArgs) -> Outcome {
                 nozzle: args.nozzle,
                 process: args.process.as_deref(),
                 filaments,
+                filaments_given: !args.filament.is_empty(),
             },
             keep_own,
         )?;
         let mut warnings = warnings;
+        if !kept.is_empty() {
+            let mut config =
+                orca::config(&project)?.context("the project has no settings to keep values in")?;
+            for (key, value) in kept {
+                match value {
+                    Some(v) => {
+                        config.insert(key, v);
+                    }
+                    None => {
+                        warnings.push(format!("keep: '{key}' was not in the project's settings"))
+                    }
+                }
+            }
+            orca::set_config(&mut project, &config)?;
+        }
         if !args.set.is_empty() {
             let mut config = orca::config(&project)?
                 .context("the project has no settings to change: give a template or nozzle too")?;
@@ -1169,6 +1273,7 @@ pub fn edit(cwd: &Path, args: &EditArgs) -> Outcome {
     Outcome::from_result((|| {
         let (input, output) = new_output(cwd, &args.input, &args.output)?;
         let machine = fdm_machine(cwd)?;
+        let frame = edits::Frame::parse(args.frame.as_deref().unwrap_or("object"))?;
         let mut project = orca::read(&input)?;
         // Renames first: later targets may use the new names or the old ones
         // (a rename moves nothing, so indices stay).
@@ -1207,6 +1312,12 @@ pub fn edit(cwd: &Path, args: &EditArgs) -> Outcome {
         if list.is_empty() && adds.is_empty() && done.is_empty() {
             bail!("nothing to do: give rename, type, set, add, or remove");
         }
+        let scope = key_scope()?;
+        for e in &list {
+            if let Edit::Set(_, key, Some(_)) = e {
+                edits::refuse_plate_key(key, scope.as_ref())?;
+            }
+        }
         let mut warnings = Vec::new();
         if let Some(config) = orca::config(&project)? {
             for e in &list {
@@ -1221,7 +1332,7 @@ pub fn edit(cwd: &Path, args: &EditArgs) -> Outcome {
         }
         for (object, parts) in adds {
             let names: Vec<String> = parts.iter().map(|p| p.name.clone()).collect();
-            edits::add_parts(&mut project.package.scene, object, parts)?;
+            edits::add_parts(&mut project.package.scene, object, parts, frame)?;
             done.push(format!(
                 "added {} to {}",
                 names.join(", "),
@@ -1361,6 +1472,16 @@ pub fn slice(cwd: &Path, args: &SliceArgs) -> Outcome {
         if orca::config(&project)?.is_none() {
             bail!("{} has no slicer settings: give it settings with fdm_settings (a template or nozzle) first", input.display());
         }
+        // The slicer refuses such a plate without naming the object.
+        let machine = fdm_machine(cwd)?;
+        let blocking = check::blocking(&project.package.scene, machine.volume);
+        if !blocking.is_empty() {
+            bail!(
+                "the plate cannot be sliced:\n{}\nArrange it (fdm_project with arrange) or move the objects with mesh_transform.",
+                blocking.iter().map(|b| format!("  {b}")).collect::<Vec<_>>().join("\n")
+            );
+        }
+        let plate_warnings = report(&project, &machine, Vec::new())?.warnings;
         let slicer = slicer()?.context(
             "no ElegooSlicer or OrcaSlicer found: install one, or set SLICECRAFT_SLICER to its binary",
         )?;
@@ -1395,6 +1516,7 @@ pub fn slice(cwd: &Path, args: &SliceArgs) -> Outcome {
             .filter(|w| !w.is_empty())
             .map(str::to_string)
             .collect();
+        warnings.extend(plate_warnings);
         if run.gcode.len() > 1 {
             warnings.push(format!(
                 "{} plates were sliced; only plate 1 is written",
@@ -1402,6 +1524,7 @@ pub fn slice(cwd: &Path, args: &SliceArgs) -> Outcome {
             ));
         }
         let replaced = output.exists();
+        slicecraft_formats::mesh_file::create_parent(&output)?;
         let source = &run.gcode[0];
         if args.thumbnail.unwrap_or(true) {
             let (mesh, colors) = usecase::colored_mesh(&project.package.scene, &project.filaments);

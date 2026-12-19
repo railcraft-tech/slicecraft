@@ -44,6 +44,7 @@ pub struct GooWriter {
 
 impl GooWriter {
     pub fn create(path: &Path) -> Result<Self> {
+        crate::mesh_file::create_parent(path)?;
         let file =
             File::create(path).with_context(|| format!("cannot write {}", path.display()))?;
         Ok(Self {

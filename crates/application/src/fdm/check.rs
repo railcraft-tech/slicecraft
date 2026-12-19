@@ -171,6 +171,47 @@ fn rect(b: &Bounds) -> Keepout {
     [b.min[0], b.min[1], b.max[0], b.max[1]]
 }
 
+/// Problems that make the slicer refuse the plate, without saying which
+/// object: a printed part off the bed or taller than the printer, or nothing
+/// printed at all.
+pub fn blocking(scene: &Scene, bed: [f64; 3]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut printed = 0;
+    for (i, o) in scene.objects.iter().enumerate() {
+        let b = o.bounds();
+        if b.is_empty() || o.unprintable {
+            continue;
+        }
+        printed += 1;
+        let off = b.min[0] < -0.01
+            || b.min[1] < -0.01
+            || b.max[0] > bed[0] + 0.01
+            || b.max[1] > bed[1] + 0.01;
+        if off {
+            out.push(format!(
+                "[{i}] {} spans X {:.1}..{:.1}, Y {:.1}..{:.1}: off the {}x{} mm bed",
+                o.name, b.min[0], b.max[0], b.min[1], b.max[1], bed[0], bed[1]
+            ));
+        }
+        if b.max[2] > bed[2] + 0.01 {
+            out.push(format!(
+                "[{i}] {} is {:.1} mm tall; the printer builds {} mm",
+                o.name, b.max[2], bed[2]
+            ));
+        }
+        if b.min[2] < -0.05 {
+            out.push(format!(
+                "[{i}] {} goes {:.2} mm below the bed",
+                o.name, -b.min[2]
+            ));
+        }
+    }
+    if printed == 0 {
+        out.push("nothing on the plate prints: every object is empty, unprintable, or only modifiers and blockers".into());
+    }
+    out
+}
+
 /// Plate problems: objects off the bed or in a keep-out, floating, below
 /// the bed, overlapping each other, with nothing to print, or on a slot the
 /// project has no filament for.
@@ -276,6 +317,30 @@ mod tests {
         assert!(has("[3] b has no printed part"));
         assert!(has("[4] p is on the purge"));
         let _ = Part::default();
+    }
+
+    #[test]
+    fn an_off_bed_plate_blocks_slicing_and_names_the_object() {
+        let mut off = Object::from_mesh(
+            "Pokrywa",
+            Mesh::cuboid([-70.0, -15.0, 0.0], [203.0, 126.0, 13.5]),
+        );
+        off.filament = Some(1);
+        let ok = Object::from_mesh("Spod", Mesh::cuboid([10.0, 10.0, 0.0], [50.0, 50.0, 10.0]));
+        let scene = Scene {
+            objects: vec![off, ok],
+            ..Scene::default()
+        };
+        let b = blocking(&scene, [256.0; 3]);
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert!(b[0].starts_with("[0] Pokrywa spans X -70.0..203.0"));
+        let mut only_blocker = Object::from_mesh("b", Mesh::cuboid([1.0; 3], [2.0; 3]));
+        only_blocker.parts[0].kind = PartKind::SupportBlocker;
+        let empty = Scene {
+            objects: vec![only_blocker],
+            ..Scene::default()
+        };
+        assert!(blocking(&empty, [256.0; 3])[0].starts_with("nothing on the plate prints"));
     }
 
     #[test]

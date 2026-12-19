@@ -68,3 +68,13 @@ fn units_scale_vertices() {
     let xml = r#"<model unit="centimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1"><mesh><vertices><vertex x="1" y="0" z="0"/></vertices><triangles/></mesh></object></resources><build/></model>"#;
     assert_eq!(read::parse_for_test(xml).unwrap(), 1);
 }
+
+#[test]
+fn a_missing_output_folder_is_made() {
+    let dir = std::env::temp_dir().join(format!("slicecraft-folder-{}", std::process::id()));
+    let path = dir.join("a/b/out.stl");
+    let package = sample();
+    crate::mesh_file::write_package(&package, Layout::Single, &path).unwrap();
+    assert!(path.is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -112,6 +112,34 @@ fn overlaps(a: &Keepout, b: &Keepout) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
+/// Up to `n` of `candidates`, closest to `name` first (edit distance,
+/// ignoring case).
+pub fn closest(name: &str, candidates: &[String], n: usize) -> Vec<String> {
+    let distance = |a: &str, b: &str| -> usize {
+        let (a, b): (Vec<char>, Vec<char>) = (
+            a.to_lowercase().chars().collect(),
+            b.to_lowercase().chars().collect(),
+        );
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.iter().enumerate() {
+            let mut prev = row[0];
+            row[0] = i + 1;
+            for (j, cb) in b.iter().enumerate() {
+                let next = (prev + usize::from(ca != cb))
+                    .min(row[j] + 1)
+                    .min(row[j + 1] + 1);
+                prev = row[j + 1];
+                row[j + 1] = next;
+            }
+        }
+        row[b.len()]
+    };
+    let mut ranked: Vec<(usize, &String)> =
+        candidates.iter().map(|c| (distance(name, c), c)).collect();
+    ranked.sort();
+    ranked.into_iter().take(n).map(|(_, c)| c.clone()).collect()
+}
+
 /// Find an object by index or name.
 pub fn find_object(scene: &Scene, key: &str) -> Result<usize> {
     if let Ok(i) = key.parse::<usize>() {
@@ -523,6 +551,20 @@ mod tests {
         assert_eq!(r.whole, 2);
         let (mesh, colors) = colored_mesh(&s, &[]);
         assert_eq!(mesh.triangles.len(), colors.len());
+    }
+
+    #[test]
+    fn the_closest_preset_comes_first() {
+        let names: Vec<String> = [
+            "0.12mm Fine @Elegoo CC2 0.4 nozzle",
+            "0.16mm Optimal @Elegoo CC2 0.4 nozzle",
+            "0.20mm Standard @Elegoo CC2 0.4 nozzle",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let near = closest("0.12mm Fine @Elegoo CC2 0.4 nozle", &names, 2);
+        assert_eq!(near, vec![names[0].clone(), names[1].clone()]);
     }
 
     #[test]

@@ -47,7 +47,13 @@ pub fn object_path(index: usize) -> String {
 
 pub fn write<W: Write + Seek>(package: &Package, layout: Layout, out: W) -> Result<()> {
     let mut zip = ZipWriter::new(out);
+    let [y, mo, d, h, mi, sec] = crate::bytes::now_utc();
+    let now = zip::DateTime::from_date_and_time(
+        y as u16, mo as u8, d as u8, h as u8, mi as u8, sec as u8,
+    )
+    .unwrap_or_default();
     let deflate = SimpleFileOptions::default()
+        .last_modified_time(now)
         .compression_method(CompressionMethod::Deflated)
         .compression_level(Some(6))
         .large_file(false);
@@ -170,7 +176,9 @@ pub fn write<W: Write + Seek>(package: &Package, layout: Layout, out: W) -> Resu
 
     for (name, bytes) in &package.attachments {
         let options = if name.ends_with(".png") || name.ends_with(".jpg") {
-            SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
+            SimpleFileOptions::default()
+                .last_modified_time(now)
+                .compression_method(CompressionMethod::Stored)
         } else {
             deflate
         };

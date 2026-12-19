@@ -90,6 +90,9 @@ Readers check every size and offset they read against the file's length before a
 - Files made from old geometry (plate G-code, slice info, plate JSON and pictures) are dropped on every write; new plate pictures are rendered with filament colours.
 - Paint is the slicer's `paint_color` tree code (`domain::fdm::paint`); `application::fdm::paint` splits edge triangles in the code, never in the mesh.
 - `fdm project` builds objects from specs: a plain 3MF keeps its objects as they are, and `NAME=PART + PART` makes one object whose parts keep their plate positions. Arranging moves whole objects.
+- `fdm edit add` maps added files through `edit::source_frame` (the first printed part's matrix after undoing its `source_offset_*`), or through the inverse object transform with `frame: plate`. Per-object and per-part `set` refuses printer and filament keys (`edit::refuse_plate_key`, from the installed slicer's presets, else a fixed list).
+- `fdm slice` refuses a plate `check::blocking` finds unprintable (off the bed, too tall, nothing printed) before running the slicer, naming the objects.
+- A missing preset is reported with the closest names for the printer (`fdm::closest`, edit distance), not every vendor's list.
 - Every FDM report lists key settings, objects with parts, slots, types, and overrides, and `check::warnings` (off the bed, in the purge area or tower, floating, overlapping, nothing printed, slots without filament).
 - `fdm slice` runs the installed slicer on the project in a scratch directory, adds the thumbnail, and reads the G-code footer into `GcodeSummary`.
 

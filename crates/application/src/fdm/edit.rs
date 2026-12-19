@@ -187,16 +187,127 @@ pub fn apply(scene: &mut Scene, edits: Vec<Edit>) -> Result<Vec<String>> {
     Ok(done)
 }
 
-/// Add parts given in plate coordinates to object `object`, keeping where
-/// they are on the plate.
-pub fn add_parts(scene: &mut Scene, object: usize, parts: Vec<Part>) -> Result<()> {
+/// What the slicer lets an object or part override: its process (print)
+/// settings. Printer and filament settings apply to the whole plate.
+#[derive(Debug, Clone, Default)]
+pub struct KeyScope {
+    /// Keys of a process preset: allowed per object.
+    pub process: Vec<String>,
+    /// Keys of printer and filament presets.
+    pub plate: Vec<String>,
+}
+
+/// Prefixes and keys that belong to the printer, the plate, or a filament,
+/// for when no slicer is installed to ask.
+const PLATE_PREFIXES: &[&str] = &[
+    "machine_",
+    "printer_",
+    "filament_",
+    "nozzle_",
+    "extruder_",
+    "bed_",
+    "chamber_",
+    "thumbnails",
+];
+const PLATE_KEYS: &[&str] = &[
+    "printable_area",
+    "printable_height",
+    "curr_bed_type",
+    "gcode_flavor",
+    "retraction_length",
+    "retraction_speed",
+    "deretraction_speed",
+    "z_hop",
+    "wipe_tower_x",
+    "wipe_tower_y",
+    "enable_prime_tower",
+    "prime_tower_width",
+    "prime_volume",
+    "flush_volumes_matrix",
+    "flush_volumes_vector",
+];
+
+/// Refuse a per-object or per-part setting the slicer only keeps for the
+/// whole plate (printer and filament settings): set it on the project with
+/// `fdm_settings` instead.
+pub fn refuse_plate_key(key: &str, scope: Option<&KeyScope>) -> Result<()> {
+    let plate_only = match scope {
+        Some(s) if !s.process.is_empty() => {
+            !s.process.iter().any(|k| k == key)
+                && (s.plate.iter().any(|k| k == key) || PLATE_KEYS.contains(&key))
+        }
+        _ => {
+            PLATE_KEYS.contains(&key)
+                || PLATE_PREFIXES.iter().any(|p| key.starts_with(p))
+                || key.ends_with("_gcode")
+        }
+    };
+    if plate_only {
+        bail!("'{key}' is a printer or filament setting, kept for the whole plate: set it with fdm_settings set, not per object");
+    }
+    Ok(())
+}
+
+/// Which coordinates an added part's file is in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Frame {
+    /// The frame of the object's own source file: meshes exported together
+    /// from one CAD model land where they belong, wherever the object was
+    /// arranged.
+    #[default]
+    Object,
+    /// Plate coordinates, as `fdm_info` reports them.
+    Plate,
+}
+
+impl Frame {
+    pub fn parse(text: &str) -> Result<Self> {
+        match text {
+            "object" => Ok(Self::Object),
+            "plate" => Ok(Self::Plate),
+            other => bail!("frame '{other}': use object or plate"),
+        }
+    }
+}
+
+/// How the object's source file maps into the object: its first printed
+/// part's matrix, after undoing the offset the slicer moved that part's
+/// vertices by when it loaded the file (`source_offset_*`).
+pub fn source_frame(
+    object: &slicecraft_domain::scene::Object,
+) -> slicecraft_domain::geometry::Transform {
+    use slicecraft_domain::geometry::Transform;
+    let Some(first) = object
+        .parts
+        .iter()
+        .find(|p| p.kind.is_solid())
+        .or(object.parts.first())
+    else {
+        return Transform::IDENTITY;
+    };
+    let offset = |axis: &str| -> f64 {
+        first
+            .settings
+            .iter()
+            .find(|(k, _)| k == &format!("source_offset_{axis}"))
+            .and_then(|(_, v)| v.trim().parse().ok())
+            .unwrap_or(0.0)
+    };
+    Transform::translation([-offset("x"), -offset("y"), -offset("z")]).then(&first.transform)
+}
+
+/// Add parts to object `object`. Their coordinates are in `frame`.
+pub fn add_parts(scene: &mut Scene, object: usize, parts: Vec<Part>, frame: Frame) -> Result<()> {
     let o = &mut scene.objects[object];
-    let back = o
-        .transform
-        .inverse()
-        .ok_or_else(|| anyhow!("{}'s transform cannot be undone", o.name))?;
+    let into = match frame {
+        Frame::Object => source_frame(o),
+        Frame::Plate => o
+            .transform
+            .inverse()
+            .ok_or_else(|| anyhow!("{}'s transform cannot be undone", o.name))?,
+    };
     for mut part in parts {
-        part.transform = part.transform.then(&back);
+        part.transform = part.transform.then(&into);
         o.parts.push(part);
     }
     Ok(())
@@ -224,6 +335,23 @@ mod tests {
     }
 
     #[test]
+    fn printer_and_filament_keys_are_refused_per_object() {
+        assert!(refuse_plate_key("nozzle_diameter", None).is_err());
+        assert!(refuse_plate_key("filament_type", None).is_err());
+        assert!(refuse_plate_key("machine_start_gcode", None).is_err());
+        assert!(refuse_plate_key("ironing_type", None).is_ok());
+        assert!(refuse_plate_key("ironing_typo", None).is_ok());
+        let scope = KeyScope {
+            process: vec!["wall_loops".into(), "ironing_type".into()],
+            plate: vec!["nozzle_diameter".into(), "nozzle_temperature".into()],
+        };
+        assert!(refuse_plate_key("nozzle_temperature", Some(&scope)).is_err());
+        assert!(refuse_plate_key("wall_loops", Some(&scope)).is_ok());
+        // Unknown to both: left to the unknown-key warning.
+        assert!(refuse_plate_key("ironing_typo", Some(&scope)).is_ok());
+    }
+
+    #[test]
     fn edits_resolve_first_and_remove_last() {
         let mut s = scene();
         let edits = vec![
@@ -247,16 +375,42 @@ mod tests {
     }
 
     #[test]
-    fn added_parts_stay_where_they_are_on_the_plate() {
-        let mut s = scene();
-        let part = Part {
-            name: "new".into(),
-            mesh: Mesh::cuboid([100.0, 50.0, 10.0], [101.0, 51.0, 11.0]),
+    fn added_parts_follow_the_object_or_keep_plate_coordinates() {
+        // The object's mesh came from a file at 0..10 and was arranged to X 100, Y 50.
+        let part = || Part {
+            name: "inlay".into(),
+            mesh: Mesh::cuboid([2.0, 2.0, 9.0], [4.0, 4.0, 10.0]),
             ..Part::default()
         };
-        add_parts(&mut s, 0, vec![part]).unwrap();
-        let world = s.objects[0].world_mesh().bounds();
-        assert!((world.max[2] - 11.0).abs() < 1e-6, "{world:?}");
-        assert!((world.max[0] - 110.0).abs() < 1e-6);
+        let mut s = scene();
+        add_parts(&mut s, 0, vec![part()], Frame::Object).unwrap();
+        let o = &s.objects[0];
+        let mut m = o.parts[2].mesh.clone();
+        m.transform(&o.parts[2].transform.then(&o.transform));
+        let b = m.bounds();
+        assert!(
+            (b.min[0] - 102.0).abs() < 1e-6 && (b.min[1] - 52.0).abs() < 1e-6,
+            "{b:?}"
+        );
+
+        let mut s = scene();
+        add_parts(&mut s, 0, vec![part()], Frame::Plate).unwrap();
+        let o = &s.objects[0];
+        let mut m = o.parts[2].mesh.clone();
+        m.transform(&o.parts[2].transform.then(&o.transform));
+        assert!((m.bounds().min[0] - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_source_frame_undoes_the_slicers_offset() {
+        // As ElegooSlicer stores a loaded STL: vertices shifted by the source
+        // offset, the part moved back by its matrix.
+        let mut s = scene();
+        let o = &mut s.objects[0];
+        o.parts[0].transform = Transform::translation([0.0, 0.0, 8.95]);
+        o.parts[0].settings = vec![("source_offset_z".into(), "8.95".into())];
+        let f = source_frame(o);
+        let p = f.apply([1.0, 2.0, 3.0]);
+        assert!((p[2] - 3.0).abs() < 1e-9, "{p:?}");
     }
 }

@@ -24,7 +24,7 @@ The 16K has a tilt vat: lift and retract are fixed at 0.05 and the second stage 
    - Settings: `template` (a project the user saved from the slicer, with their presets), or stock presets with `nozzle` (0.2/0.4/0.6/0.8) and `process`. With a template, `filament` only changes colours unless a preset is named (`PLA:#FFFFFF:Elegoo PLA Matte @ECC2`).
    - Read the warnings: floating or overlapping objects mean parts were meant.
 2. `fdm_info` to check key settings, parts, and slots; `mesh_render` with `output: "inline"` shows the slot colours.
-3. `fdm_edit` for per-object settings (`set: ["Lid:ironing_type=top"]`), part types, renames, adding or removing parts; `fdm_assign` for slots; `fdm_paint` for colour bands (`z: "10-12", subdivide: 0.5`) or tops (`facing: "up"`).
+3. `fdm_edit add` puts a file's meshes into an object in that object's source frame (inlays exported with the body land in place even after arranging). `fdm_edit` for per-object settings (`set: ["Lid:ironing_type=top"]`), part types, renames, adding or removing parts; `fdm_assign` for slots; `fdm_paint` for colour bands (`z: "10-12", subdivide: 0.5`) or tops (`facing: "up"`).
 4. `fdm_settings` to put other settings on a finished project (another template, another nozzle, `set: ["enable_support=1"]`).
 5. `fdm_slice` slices with the installed ElegooSlicer/OrcaSlicer and reports time, grams per slot, and the slicer's warnings. Fix what it reports before the user prints.
 6. Slot N prints as tool T(N-1); the printer maps tools to CANVAS trays when the print starts.

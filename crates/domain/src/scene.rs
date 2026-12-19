@@ -134,7 +134,8 @@ pub struct ObjectInfo {
     pub parts: usize,
     /// Triangles over all parts.
     pub triangles: usize,
-    /// Plate coordinates of the solid parts, mm.
+    /// Plate coordinates of the printed parts, or of every part when none
+    /// prints, mm.
     pub bounds: Bounds,
     /// Width, depth, height, mm.
     pub size: [f64; 3],
@@ -201,7 +202,10 @@ impl Object {
     }
 
     pub fn info(&self, index: usize) -> ObjectInfo {
-        let bounds = self.bounds();
+        // With no printed part, the bounds of what there is.
+        let bounds = Some(self.bounds())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| self.all_bounds());
         ObjectInfo {
             index,
             name: self.name.clone(),
@@ -212,6 +216,18 @@ impl Object {
             filament: self.filament,
             painted_triangles: self.parts.iter().map(|p| p.paint.len()).sum(),
         }
+    }
+
+    /// Plate-space bounds of every part, modifiers and blockers included.
+    pub fn all_bounds(&self) -> Bounds {
+        let mut b = Bounds::EMPTY;
+        for part in &self.parts {
+            let t = part.transform.then(&self.transform);
+            for v in &part.mesh.vertices {
+                b.add(t.apply(crate::geometry::widen(*v)));
+            }
+        }
+        b
     }
 
     /// Move the object so its lowest point is on the plate.

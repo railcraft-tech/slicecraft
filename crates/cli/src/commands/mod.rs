@@ -174,13 +174,16 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "mesh_convert",
-            description: "Convert between STL and 3MF. STL merges every object; 3MF keeps them apart.",
+            description: "Convert between STL and 3MF, or export one part. STL merges the printed parts of every object (an error when there are none); 3MF keeps objects, parts, and slicer metadata. part writes one object or part alone, any type, in plate or source coordinates.",
             read_only: false,
             returns: Returns::Data(data::<slicecraft_application::mesh::SceneReport>),
             input_schema: schema(
                 json!({
                     "input": {"type": "string", "description": "An STL or 3MF file."},
-                    "output": {"type": "string", "description": "New .stl or .3mf file."}
+                    "output": {"type": "string", "description": "New .stl or .3mf file."},
+                    "part": {"type": "string", "description": "Write only this object or part, OBJECT or OBJECT/PART by index or name as fdm_info lists them, whatever its type (a support blocker, for example)."},
+                    "frame": {"type": "string", "enum": ["plate", "object"], "description": "Coordinates of a part written alone: plate (default), or object, the frame of its object's source file."},
+                    "parts": {"type": "string", "enum": ["printed", "all"], "description": "printed (default): an STL gets printed parts only, and having none is an error. all: modifiers, blockers, and enforcers too."}
                 }),
                 &["input", "output"],
             ),
@@ -358,6 +361,7 @@ fn registry() -> Vec<Tool> {
                     "process": {"type": "string", "description": "A process preset name for stock presets."},
                     "filament": {"type": "array", "items": {"type": "string"}, "description": "Slots in order as MATERIAL:COLOR[:PRESET]. Alone, it changes only the filaments."},
                     "set": {"type": "array", "items": {"type": "string"}, "description": "Project settings as KEY=VALUE, applied last, for example [\"wipe_tower_y=150\", \"enable_support=1\", \"layer_height=0.16\"]. A list setting takes comma-separated values or one value for all."},
+                    "keep": {"type": "array", "items": {"type": "string"}, "description": "Settings to carry over from the project's current settings onto the new ones, for example [\"enable_support\", \"support_type\", \"support_on_build_plate_only\"] when switching to another nozzle's stock presets."},
                     "format": format_property()
                 }),
                 &["input", "output"],
@@ -391,7 +395,8 @@ fn registry() -> Vec<Tool> {
                     "rename": {"type": "array", "items": {"type": "string"}, "description": "TARGET=NAME, for example [\"0=Lid\", \"Lid/1=White labels\"]."},
                     "type": {"type": "array", "items": {"type": "string"}, "description": "OBJECT/PART=TYPE with TYPE normal, modifier, support_blocker, support_enforcer, or negative."},
                     "set": {"type": "array", "items": {"type": "string"}, "description": "TARGET:KEY=VALUE with a slicer setting key, for example [\"Lid:ironing_type=top\", \"Bottom:enable_support=1\"]. An empty value removes the override."},
-                    "add": {"type": "array", "items": {"type": "string"}, "description": "OBJECT+=FILE[@SLOT][:TYPE]: the file's meshes become parts of the object at their own coordinates."},
+                    "add": {"type": "array", "items": {"type": "string"}, "description": "OBJECT+=FILE[@SLOT][:TYPE]: the file's meshes become parts of the object. Their coordinates are taken in the object's own source file (frame object), so an inlay exported with the body lands in place wherever the object was arranged. To build such objects in one call, use part groups in fdm_project."},
+                    "frame": {"type": "string", "enum": ["object", "plate"], "description": "Coordinates of added files: object (default), the frame of the object's own source file; plate, the plate coordinates fdm_info shows."},
                     "remove": {"type": "array", "items": {"type": "string"}, "description": "TARGET: an object, or OBJECT/PART."},
                     "format": format_property()
                 }),

@@ -492,6 +492,12 @@ pub fn write(
     scene
         .metadata
         .push(("slicecraft".into(), env!("CARGO_PKG_VERSION").into()));
+    let [y, m, d, ..] = crate::bytes::now_utc();
+    let today = format!("{y:04}-{m:02}-{d:02}");
+    if scene.metadata("CreationDate").is_none_or(str::is_empty) {
+        scene.set_metadata("CreationDate", today.clone());
+    }
+    scene.set_metadata("ModificationDate", today);
     write_package(&package, Layout::Split, path)
 }
 
