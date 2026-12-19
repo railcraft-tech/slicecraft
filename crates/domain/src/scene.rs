@@ -27,7 +27,15 @@ pub struct Object {
     pub filament: Option<u32>,
     /// Plate the object is on, 1-based. Slicers with several plates use it.
     pub plate: Option<u32>,
+    /// The slicer leaves the object out of the print (3MF `printable="0"`).
+    pub unprintable: bool,
+    /// What the slicer keeps per object besides name and slot: setting
+    /// overrides such as `enable_support`, and its own records. Key, value.
+    pub settings: Vec<(String, String)>,
 }
+
+/// Painted triangles: triangle index and the slicer's code, in triangle order.
+pub type Painted = Vec<(u32, Box<str>)>;
 
 #[derive(Debug, Clone, Default)]
 pub struct Part {
@@ -42,16 +50,31 @@ pub struct Part {
     /// Painted triangles: index and the slicer's hex encoding of the
     /// triangle's colour split (`paint_color` / `slic3rpe:mmu_segmentation`).
     pub paint: Vec<(u32, Box<str>)>,
+    /// The slicer's other per-triangle painting, kept as it is: support
+    /// (`paint_supports`), seam (`paint_seam`), fuzzy skin
+    /// (`paint_fuzzy_skin`), and `face_property`. Name, then triangle and
+    /// code in triangle order.
+    pub other_paint: Vec<(String, Painted)>,
+    /// What the slicer keeps per part besides name, slot, type, and matrix:
+    /// setting overrides (for a modifier, the settings it applies) and its
+    /// own records such as `source_file`. Key, value.
+    pub settings: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+/// What a part is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PartKind {
+    /// Printed material.
     #[default]
     Normal,
+    /// Changes settings (or the slot) of the volume it overlaps.
     Modifier,
+    /// No supports where it overlaps.
     SupportBlocker,
+    /// Supports where it overlaps.
     SupportEnforcer,
+    /// Subtracted from the object.
     Negative,
 }
 
@@ -64,6 +87,24 @@ impl PartKind {
             Self::SupportEnforcer => "support_enforcer",
             Self::Negative => "negative_part",
         }
+    }
+
+    /// A part type as people write it: `normal`, `modifier`,
+    /// `support_blocker` (or `blocker`), `support_enforcer` (or `enforcer`),
+    /// `negative`, or the slicer's own names.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        Ok(match text.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "normal" | "normal_part" | "part" => Self::Normal,
+            "modifier" | "modifier_part" => Self::Modifier,
+            "support_blocker" | "blocker" => Self::SupportBlocker,
+            "support_enforcer" | "enforcer" => Self::SupportEnforcer,
+            "negative" | "negative_part" | "negative_volume" => Self::Negative,
+            other => {
+                return Err(format!(
+                    "'{other}' is not a part type: use normal, modifier, support_blocker, support_enforcer, or negative"
+                ))
+            }
+        })
     }
 
     pub fn of_orca(name: &str) -> Self {
@@ -115,6 +156,24 @@ impl Object {
             }],
             name,
             ..Self::default()
+        }
+    }
+
+    /// The slot the object prints with. The slicers ignore a single part's
+    /// own slot, so a one-part object takes its part's when it has none.
+    pub fn slot(&self) -> u32 {
+        let single = (self.parts.len() == 1)
+            .then(|| self.parts[0].filament)
+            .flatten();
+        self.filament.or(single).unwrap_or(1)
+    }
+
+    /// The slot part `k` prints with, as the slicers resolve it.
+    pub fn part_slot(&self, k: usize) -> u32 {
+        if self.parts.len() == 1 {
+            self.slot()
+        } else {
+            self.parts[k].filament.unwrap_or_else(|| self.slot())
         }
     }
 

@@ -3,7 +3,7 @@
 use rhai::{Dynamic, Map};
 use serde_json::Value;
 
-use crate::commands::output::{write_file, wrote, Artifact, Product, Target, Written};
+use crate::commands::output::{write_file, written, Artifact, Product, Target, Written};
 
 use super::Session;
 
@@ -19,10 +19,10 @@ pub fn into_script(session: &Session, product: Product) -> Result<Dynamic, Strin
         Product::File { artifact, target } => {
             session.charge(artifact.bytes.len())?;
             if let Target::Given(_) | Target::Default(_) = target {
-                if let Written::Path(path) =
+                if let Written::Path(path, replaced) =
                     write_file(&artifact, &target).map_err(|err| format!("{err:#}"))?
                 {
-                    session.note(&wrote(&path));
+                    session.note(&written(&path, replaced));
                 }
             }
             Ok(Dynamic::from(*artifact))

@@ -100,8 +100,14 @@ enum ResinKind {
 
 #[derive(Subcommand)]
 enum FdmKind {
-    /// Build a project 3MF with objects on filament slots.
+    /// Build a project 3MF with objects and parts on filament slots.
     Project(fdm::ProjectArgs),
+    /// Give a project other slicer settings, keeping its objects.
+    Settings(fdm::SettingsArgs),
+    /// Rename, retype, add, remove parts; per-object settings.
+    Edit(fdm::EditArgs),
+    /// Slice a project headless with ElegooSlicer or OrcaSlicer.
+    Slice(fdm::SliceArgs),
     /// Printer, filaments, objects, and paint of a project.
     Info(fdm::InfoArgs),
     /// Put objects or parts on filament slots.
@@ -143,6 +149,13 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // `inline` outputs on the CLI go to the current directory: make that cwd.
+    if cli.cwd.is_some() {
+        if let Err(err) = std::env::set_current_dir(&cwd) {
+            eprintln!("slicecraft: working directory: {err}");
+            std::process::exit(2);
+        }
+    }
     let outcome = match cli.command {
         Command::Mcp => match commands::mcp::serve() {
             Ok(()) => return,
@@ -171,6 +184,9 @@ fn main() {
         }
         Command::Fdm { kind } => match kind {
             FdmKind::Project(a) => fdm::project(&cwd, &a),
+            FdmKind::Settings(a) => fdm::settings_cmd(&cwd, &a),
+            FdmKind::Edit(a) => fdm::edit(&cwd, &a),
+            FdmKind::Slice(a) => fdm::slice(&cwd, &a),
             FdmKind::Info(a) => fdm::info(&cwd, &a),
             FdmKind::Assign(a) => fdm::assign(&cwd, &a),
             FdmKind::Paint(a) => fdm::paint(&cwd, &a),

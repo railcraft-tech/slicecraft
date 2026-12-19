@@ -29,10 +29,13 @@ The tools:
 | `resin_preview` | The stored preview picture |
 | `resin_edit` | A copy with new settings or in the other format |
 | `resin_settings` | The settings a slice starts from |
-| `fdm_project` | A multi-filament OrcaSlicer/ElegooSlicer project 3MF |
+| `fdm_project` | A multi-filament OrcaSlicer/ElegooSlicer project 3MF from files and part groups |
+| `fdm_settings` | Other slicer settings on an existing project: template, stock nozzle and process, filaments |
 | `fdm_info` | Printer, filaments, objects, and paint of a project |
 | `fdm_assign` | Objects and parts on filament slots |
+| `fdm_edit` | Rename, change part types, add and remove parts, per-object settings |
 | `fdm_paint` | Paint triangles by height band, box, or direction |
+| `fdm_slice` | Slice a project headless with the installed slicer; time and filament per slot |
 | `fdm_thumbnail` | A PNG thumbnail block in G-code |
 | `script_list` | Scripts named in `slicecraft.yaml` |
 | `script_api` | These pages |

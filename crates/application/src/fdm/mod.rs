@@ -1,12 +1,17 @@
 //! FDM project use cases: arrange objects on the bed, put objects and parts
 //! on filament slots, paint triangles, and add a thumbnail to G-code.
 
+pub mod check;
+pub mod edit;
+pub mod settings;
+pub mod spec;
+
 use std::io::{BufRead, Write};
 
 use anyhow::{bail, Result};
 use base64::Engine as _;
 use serde::Serialize;
-use slicecraft_domain::fdm::paint::{paint_triangle, PaintTree};
+use slicecraft_domain::fdm::paint::{paint_triangle, Coverage, PaintTree};
 use slicecraft_domain::fdm::Filament;
 use slicecraft_domain::geometry::{cross, length, sub, widen, Bounds, Transform, Vec3};
 use slicecraft_domain::mesh::Mesh;
@@ -214,11 +219,50 @@ impl Facing {
 }
 
 impl Selection {
-    fn inside(&self, p: Vec3) -> bool {
-        self.z.is_none_or(|[lo, hi]| p[2] >= lo && p[2] < hi)
-            && self
-                .boxed
-                .is_none_or(|b| (0..3).all(|i| p[i] >= b[i] && p[i] <= b[i + 3]))
+    /// How much of the triangle `p` the region covers. The region (a band, a
+    /// box, or both) is convex, so every corner inside means all of it is.
+    pub fn classify(&self, p: &[Vec3; 3]) -> Coverage {
+        let lo = |i: usize| p.iter().map(|v| v[i]).fold(f64::INFINITY, f64::min);
+        let hi = |i: usize| p.iter().map(|v| v[i]).fold(f64::NEG_INFINITY, f64::max);
+        let mut all = true;
+        if let Some([zlo, zhi]) = self.z {
+            if hi(2) < zlo || lo(2) >= zhi {
+                return Coverage::Outside;
+            }
+            all &= lo(2) >= zlo && hi(2) < zhi;
+        }
+        if let Some(b) = self.boxed {
+            for i in 0..3 {
+                if hi(i) < b[i] || lo(i) > b[i + 3] {
+                    return Coverage::Outside;
+                }
+                all &= lo(i) >= b[i] && hi(i) <= b[i + 3];
+            }
+        }
+        if all {
+            Coverage::Inside
+        } else {
+            Coverage::Partial
+        }
+    }
+
+    /// How finely to split edge triangles when the caller does not say: a
+    /// quarter of the region's smallest extent, between 0.2 and 2 mm.
+    pub fn default_edge(&self) -> f64 {
+        let mut extent = f64::INFINITY;
+        if let Some([lo, hi]) = self.z {
+            extent = extent.min(hi - lo);
+        }
+        if let Some(b) = self.boxed {
+            for i in 0..3 {
+                extent = extent.min(b[i + 3] - b[i]);
+            }
+        }
+        if extent.is_finite() {
+            (extent / 4.0).clamp(0.2, 2.0)
+        } else {
+            1.0
+        }
     }
 }
 
@@ -258,19 +302,7 @@ pub fn paint(
                 if l == 0.0 || !sel.facing.accepts(n[2] / l) {
                     continue;
                 }
-                let centre = [
-                    (p[0][0] + p[1][0] + p[2][0]) / 3.0,
-                    (p[0][1] + p[1][1] + p[2][1]) / 3.0,
-                    (p[0][2] + p[1][2] + p[2][2]) / 3.0,
-                ];
-                let flags = [
-                    sel.inside(p[0]),
-                    sel.inside(p[1]),
-                    sel.inside(p[2]),
-                    sel.inside(centre),
-                ];
-                let all = flags.iter().all(|f| *f);
-                let none = !flags.iter().any(|f| *f);
+                let coverage = sel.classify(&p);
                 let existing = paint
                     .get(&(k as u32))
                     .and_then(|c| PaintTree::decode(c).ok());
@@ -279,24 +311,21 @@ pub fn paint(
                     Some(PaintTree::Leaf(s)) => Some(*s),
                     Some(_) => None,
                 };
-                let tree = if all || (max_edge.is_none() && flags[3]) {
-                    report.whole += 1;
-                    PaintTree::Leaf(slot)
-                } else if none || max_edge.is_none() {
-                    continue;
-                } else if let Some(outside) = outside {
-                    report.split += 1;
-                    paint_triangle(
-                        p,
-                        slot,
-                        outside,
-                        &|q| sel.inside(q),
-                        max_edge.unwrap_or(1.0),
-                        7,
-                    )
-                } else {
-                    report.kept += 1;
-                    continue;
+                let tree = match (coverage, outside) {
+                    (Coverage::Outside, _) => continue,
+                    (Coverage::Inside, _) => {
+                        report.whole += 1;
+                        PaintTree::Leaf(slot)
+                    }
+                    (Coverage::Partial, Some(outside)) => {
+                        report.split += 1;
+                        let edge = max_edge.unwrap_or_else(|| sel.default_edge());
+                        paint_triangle(p, slot, outside, &|q| sel.classify(q), edge, 8)
+                    }
+                    (Coverage::Partial, None) => {
+                        report.kept += 1;
+                        continue;
+                    }
                 };
                 match tree.encode() {
                     Some(code) => {
@@ -313,20 +342,37 @@ pub fn paint(
     report
 }
 
+/// Colours for slots with no known filament, so slots still differ.
+pub const SLOT_PALETTE: [[u8; 3]; 8] = [
+    [235, 235, 235],
+    [60, 60, 60],
+    [220, 40, 40],
+    [40, 100, 225],
+    [245, 200, 30],
+    [40, 170, 70],
+    [240, 130, 30],
+    [150, 70, 200],
+];
+
 /// The plate as one mesh with a colour per triangle: paint, then the part's
 /// filament, then the object's.
 pub fn colored_mesh(scene: &Scene, filaments: &[Filament]) -> (Mesh, Vec<[u8; 3]>) {
     let color = |slot: u32| -> [u8; 3] {
-        filaments
-            .iter()
-            .find(|f| f.slot == slot)
-            .map_or([200, 200, 200], |f| f.color.0)
+        filaments.iter().find(|f| f.slot == slot).map_or_else(
+            || SLOT_PALETTE[(slot.max(1) as usize - 1) % SLOT_PALETTE.len()],
+            |f| f.color.0,
+        )
     };
     let mut mesh = Mesh::default();
     let mut colors = Vec::new();
     for o in &scene.objects {
-        for part in o.parts.iter().filter(|p| p.kind.is_solid()) {
-            let base = color(part.filament.or(o.filament).unwrap_or(1));
+        for (k, part) in o
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.kind.is_solid())
+        {
+            let base = color(o.part_slot(k));
             let mut m = part.mesh.clone();
             m.transform(&part.transform.then(&o.transform));
             let mut painted = part.paint.iter().peekable();
@@ -477,6 +523,31 @@ mod tests {
         assert_eq!(r.whole, 2);
         let (mesh, colors) = colored_mesh(&s, &[]);
         assert_eq!(mesh.triangles.len(), colors.len());
+    }
+
+    #[test]
+    fn a_band_narrower_than_the_triangles_still_paints_every_wall() {
+        // A 40 x 30 x 20 box: each wall is two triangles from z 0 to 20, so no
+        // corner and no centre is in the band 4..6.
+        let mut s = Scene {
+            objects: vec![Object::from_mesh(
+                "box",
+                Mesh::cuboid([0.0; 3], [40.0, 30.0, 20.0]),
+            )],
+            ..Scene::default()
+        };
+        let sel = Selection {
+            z: Some([4.0, 6.0]),
+            ..Selection::default()
+        };
+        let r = paint(&mut s, &[0], 2, &sel, None);
+        assert_eq!((r.whole, r.split), (0, 8), "{r:?}");
+        let painted: Vec<u32> = s.objects[0].parts[0]
+            .paint
+            .iter()
+            .map(|(t, _)| *t)
+            .collect();
+        assert_eq!(painted.len(), 8);
     }
 
     #[test]

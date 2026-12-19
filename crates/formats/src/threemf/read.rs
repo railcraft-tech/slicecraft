@@ -8,7 +8,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use slicecraft_domain::geometry::Transform;
 use slicecraft_domain::mesh::Mesh;
-use slicecraft_domain::scene::{Object, Part, Scene};
+use slicecraft_domain::scene::{Object, Painted, Part, Scene};
 
 use super::xml::{attr, number};
 use super::{ObjectIds, Package, MODEL_PATH};
@@ -19,6 +19,7 @@ struct ObjectDef {
     name: Option<String>,
     mesh: Option<Mesh>,
     paint: Vec<(u32, Box<str>)>,
+    other_paint: Vec<(String, Painted)>,
     components: Vec<Component>,
 }
 
@@ -35,6 +36,7 @@ struct Item {
     object: u32,
     path: Option<String>,
     transform: Transform,
+    printable: bool,
 }
 
 #[derive(Debug, Default)]
@@ -88,6 +90,7 @@ pub fn read<R: Read + Seek>(input: R) -> Result<Package> {
             name,
             parts,
             transform: item.transform,
+            unprintable: !item.printable,
             ..Object::default()
         });
         ids.push(ObjectIds {
@@ -180,6 +183,7 @@ fn collect<R: Read + Seek>(
             mesh: mesh.clone(),
             transform: outer,
             paint: def.paint.clone(),
+            other_paint: def.other_paint.clone(),
             ..Part::default()
         });
         part_ids.push(id);
@@ -239,6 +243,7 @@ fn parse_model_xml(input: impl std::io::BufRead, size_hint: u64) -> Result<Model
     let mut vertices: Vec<[f32; 3]> = Vec::new();
     let mut triangles: Vec<[u32; 3]> = Vec::new();
     let mut paint: Vec<(u32, Box<str>)> = Vec::new();
+    let mut other_paint: Vec<(String, Painted)> = Vec::new();
     let mut metadata_key: Option<String> = None;
     let mut in_build = false;
     loop {
@@ -283,6 +288,9 @@ fn parse_model_xml(input: impl std::io::BufRead, size_hint: u64) -> Result<Model
                     let x: f32 = number(e, b"x")?.context("vertex without x")?;
                     let y: f32 = number(e, b"y")?.context("vertex without y")?;
                     let z: f32 = number(e, b"z")?.context("vertex without z")?;
+                    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+                        bail!("a vertex coordinate is not a number");
+                    }
                     vertices.push([x * scale, y * scale, z * scale]);
                 }
                 b"triangle" => {
@@ -298,6 +306,20 @@ fn parse_model_xml(input: impl std::io::BufRead, size_hint: u64) -> Result<Model
                     if let Some(p) = painted {
                         if !p.is_empty() {
                             paint.push((t, p.into()));
+                        }
+                    }
+                    for a in e.attributes().with_checks(false) {
+                        let a = a?;
+                        let Some(name) = other_paint_name(a.key.local_name().as_ref()) else {
+                            continue;
+                        };
+                        let value = String::from_utf8_lossy(&a.value).into_owned();
+                        if value.is_empty() {
+                            continue;
+                        }
+                        match other_paint.iter_mut().find(|(n, _)| n == name) {
+                            Some((_, list)) => list.push((t, value.into())),
+                            None => other_paint.push((name.to_string(), vec![(t, value.into())])),
                         }
                     }
                 }
@@ -320,6 +342,7 @@ fn parse_model_xml(input: impl std::io::BufRead, size_hint: u64) -> Result<Model
                         object,
                         path: attr(e, b"path")?.map(|p| p.into_owned()),
                         transform: transform_attr(e)?,
+                        printable: attr(e, b"printable")?.is_none_or(|v| v.trim() != "0"),
                     });
                 }
                 _ => {}
@@ -349,10 +372,12 @@ fn parse_model_xml(input: impl std::io::BufRead, size_hint: u64) -> Result<Model
                                 triangles: std::mem::take(&mut triangles),
                             });
                             def.paint = std::mem::take(&mut paint);
+                            def.other_paint = std::mem::take(&mut other_paint);
                         }
                         vertices.clear();
                         triangles.clear();
                         paint.clear();
+                        other_paint.clear();
                         out.objects.insert(id, def);
                     }
                 }
@@ -365,6 +390,18 @@ fn parse_model_xml(input: impl std::io::BufRead, size_hint: u64) -> Result<Model
         buf.clear();
     }
     Ok(out)
+}
+
+/// The project name of another per-triangle painting attribute, for the
+/// BBS names and PrusaSlicer's `slic3rpe:` ones.
+fn other_paint_name(local: &[u8]) -> Option<&'static str> {
+    Some(match local {
+        b"paint_supports" | b"custom_supports" => "paint_supports",
+        b"paint_seam" | b"custom_seam" => "paint_seam",
+        b"paint_fuzzy_skin" | b"fuzzy_skin" => "paint_fuzzy_skin",
+        b"face_property" => "face_property",
+        _ => return None,
+    })
 }
 
 fn transform_attr(e: &quick_xml::events::BytesStart<'_>) -> Result<Transform> {

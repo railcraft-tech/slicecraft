@@ -1,6 +1,8 @@
 # Files
 
-Paths are relative to the run's directory. An absolute path or one that climbs out with `..` is refused.
+Paths are relative to the run's directory. An absolute path, one that climbs out with `..`, or one that leaves the directory through a symbolic link is refused.
+
+These limits are for the file functions on this page. Tool functions take paths as the CLI and MCP do: an absolute `output` writes there. A script can do what a sequence of MCP calls can, and no more.
 
 | Function | Does |
 |---|---|

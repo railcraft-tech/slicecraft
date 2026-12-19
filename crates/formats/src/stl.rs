@@ -55,7 +55,14 @@ fn read_binary(mut input: impl Read, count: u32) -> Result<Mesh> {
                 f(&record, 20 + k * 12),
             ]
         };
-        builder.triangle([corner(0), corner(1), corner(2)]);
+        let corners = [corner(0), corner(1), corner(2)];
+        if corners.iter().flatten().any(|c| !c.is_finite()) {
+            bail!("triangle {n} has a coordinate that is not a number");
+        }
+        builder.triangle(corners);
+    }
+    if builder.is_empty() {
+        bail!("the STL has no triangles");
     }
     Ok(builder.finish())
 }
@@ -75,6 +82,9 @@ fn read_ascii(input: impl BufRead) -> Result<Mesh> {
                 .next()
                 .and_then(|w| w.parse().ok())
                 .with_context(|| format!("line {}: bad vertex", n + 1))?;
+        }
+        if p.iter().any(|c| !c.is_finite()) {
+            bail!("line {}: a coordinate is not a number", n + 1);
         }
         corners.push(p);
         if corners.len() == 3 {

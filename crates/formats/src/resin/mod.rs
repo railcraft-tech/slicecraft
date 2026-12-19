@@ -44,6 +44,20 @@ impl ResinFiles for ResinFileStore {
         })
     }
 
+    fn decode(
+        &self,
+        format: ResinFormat,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        sink: &mut dyn RunSink,
+    ) -> Result<()> {
+        match format {
+            ResinFormat::Goo => goo_rle::decode(data, width, height, sink),
+            ResinFormat::Ctb => ctb_rle::decode(data, width, height, sink),
+        }
+    }
+
     fn encoder(&self, format: ResinFormat) -> Box<dyn LayerEncoder> {
         match format {
             ResinFormat::Goo => Box::new(GooLayers),

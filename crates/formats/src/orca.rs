@@ -13,12 +13,13 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use serde_json::{json, Map, Value};
-use slicecraft_domain::fdm::{Color, Filament};
+use serde_json::{json, Value};
+use slicecraft_application::fdm::settings::{self, Config};
+use slicecraft_domain::fdm::Filament;
 use slicecraft_domain::geometry::Transform;
 use slicecraft_domain::scene::PartKind;
 
-use crate::mesh_file::{read_package, write_package};
+use crate::mesh_file::{read_raw, write_package};
 use crate::threemf::{assign_ids, Layout, Package};
 
 pub const MODEL_SETTINGS: &str = "Metadata/model_settings.config";
@@ -26,8 +27,9 @@ pub const PROJECT_SETTINGS: &str = "Metadata/project_settings.config";
 /// slicecraft's own record of the filament slots, for projects without
 /// slicer settings. Slicers ignore it.
 pub const SLICECRAFT: &str = "Metadata/slicecraft.json";
-/// What `Application` says; any of the three prefixes turns project loading on.
-pub const APPLICATION: &str = "OrcaSlicer-2.2.0";
+/// What `Application` says when no slicer is installed to ask. The slicers
+/// refuse projects from a newer version than their own, so this is old.
+pub const DEFAULT_APPLICATION: &str = "ElegooSlicer-1.0.0.0";
 
 /// A project: the package, and what its settings say about filaments.
 #[derive(Debug, Clone, Default)]
@@ -37,16 +39,68 @@ pub struct Project {
     pub printer_preset: Option<String>,
     pub process_preset: Option<String>,
     pub printer_model: Option<String>,
+    /// What reading or writing could not keep, for the report.
+    pub warnings: Vec<String>,
+    /// Plate 1's own settings (bed type, print sequence, filament maps),
+    /// as key and value, kept through a rewrite.
+    pub plate_settings: Vec<(String, String)>,
 }
 
+/// What `model_settings.config` holds: object settings by id, child
+/// elements slicecraft does not keep, and each plate's metadata.
+type ModelSettings = (
+    HashMap<u32, ObjectSettings>,
+    Vec<String>,
+    Vec<Vec<(String, String)>>,
+);
+
+/// Plate metadata slicecraft writes itself, or that names files it remakes.
+const PLATE_OWN_KEYS: &[&str] = &[
+    "plater_id",
+    "plater_name",
+    "locked",
+    "thumbnail_file",
+    "thumbnail_no_light_file",
+    "top_file",
+    "pick_file",
+    "pattern_bbox_file",
+    "gcode_file",
+];
+
 pub fn read(path: &Path) -> Result<Project> {
-    let mut package = read_package(path)?;
+    let mut package = read_raw(path)?;
+    let mut warnings = Vec::new();
+    let mut plate_settings = Vec::new();
     if let Some(bytes) = package.attachment(MODEL_SETTINGS) {
-        let settings = parse_model_settings(bytes).context("Metadata/model_settings.config")?;
+        let (settings, dropped, plates) =
+            parse_model_settings(bytes).context("Metadata/model_settings.config")?;
         apply_model_settings(&mut package, &settings);
+        if plates.len() > 1 {
+            warnings.push(format!(
+                "{}: it has {} plates; slicecraft keeps one, so every object is on plate 1 and the other plates' settings are gone",
+                path.display(),
+                plates.len()
+            ));
+        }
+        plate_settings = plates
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(k, _)| !PLATE_OWN_KEYS.contains(&k.as_str()))
+            .collect();
+        if !dropped.is_empty() {
+            warnings.push(format!(
+                "{}: slicecraft does not keep these per-object elements: {} (text or SVG emboss data, for example); the parts stay, their editing data is lost",
+                path.display(),
+                dropped.join(", ")
+            ));
+        }
     }
     let mut project = Project {
         package,
+        warnings,
+        plate_settings,
         ..Project::default()
     };
     if let Some(bytes) = project.package.attachment(PROJECT_SETTINGS) {
@@ -66,40 +120,20 @@ pub fn read(path: &Path) -> Result<Project> {
 }
 
 fn read_project_settings(project: &mut Project, config: &Value) {
-    let strings = |key: &str| -> Vec<String> {
-        match &config[key] {
-            Value::Array(a) => a
-                .iter()
-                .map(|v| v.as_str().unwrap_or_default().to_string())
-                .collect(),
-            Value::String(s) => vec![s.clone()],
-            _ => Vec::new(),
-        }
-    };
-    let colours = strings("filament_colour");
-    let types = strings("filament_type");
-    let presets = strings("filament_settings_id");
-    let n = colours.len().max(presets.len());
-    project.filaments = (0..n)
-        .map(|i| Filament {
-            slot: i as u32 + 1,
-            material: types.get(i).cloned().unwrap_or_else(|| "PLA".into()),
-            color: colours
-                .get(i)
-                .and_then(|c| Color::parse(c).ok())
-                .unwrap_or(Color([255, 255, 255])),
-            preset: presets.get(i).cloned().filter(|p| !p.is_empty()),
-        })
-        .collect();
-    project.printer_preset = config["printer_settings_id"].as_str().map(str::to_string);
-    project.process_preset = config["print_settings_id"].as_str().map(str::to_string);
-    project.printer_model = config["printer_model"].as_str().map(str::to_string);
+    let empty = Config::new();
+    let config = config.as_object().unwrap_or(&empty);
+    project.filaments = settings::filaments_of(config);
+    let text = |k: &str| config.get(k).and_then(Value::as_str).map(str::to_string);
+    project.printer_preset = text("printer_settings_id");
+    project.process_preset = text("print_settings_id");
+    project.printer_model = text("printer_model");
 }
 
 #[derive(Debug, Default)]
 struct ObjectSettings {
     name: Option<String>,
     extruder: Option<u32>,
+    settings: Vec<(String, String)>,
     parts: HashMap<u32, PartSettings>,
 }
 
@@ -108,9 +142,25 @@ struct PartSettings {
     name: Option<String>,
     extruder: Option<u32>,
     subtype: Option<String>,
+    settings: Vec<(String, String)>,
 }
 
-fn parse_model_settings(bytes: &[u8]) -> Result<HashMap<u32, ObjectSettings>> {
+/// Metadata slicecraft writes itself; everything else is kept as it was.
+const OWN_KEYS: &[&str] = &[
+    "name",
+    "extruder",
+    "matrix",
+    "source_object_id",
+    "source_volume_id",
+];
+
+/// Object and part settings, and the elements inside them slicecraft does
+/// not keep (text and SVG emboss data), by name.
+fn parse_model_settings(bytes: &[u8]) -> Result<ModelSettings> {
+    let mut dropped = Vec::new();
+    // Each plate's own metadata, outside its object instances.
+    let mut plates: Vec<Vec<(String, String)>> = Vec::new();
+    let mut in_instance = false;
     let mut reader = Reader::from_reader(bytes);
     let mut buf = Vec::new();
     let mut objects = HashMap::new();
@@ -143,22 +193,45 @@ fn parse_model_settings(bytes: &[u8]) -> Result<HashMap<u32, ObjectSettings>> {
                             }
                         }
                     }
-                    b"plate" => in_plate = true,
+                    b"plate" => {
+                        in_plate = true;
+                        plates.push(Vec::new());
+                    }
+                    b"model_instance" => in_instance = !empty,
+                    b"metadata" if in_plate && !in_instance => {
+                        let key = crate::threemf::xml_attr(e, b"key")?.unwrap_or_default();
+                        let value = crate::threemf::xml_attr(e, b"value")?.unwrap_or_default();
+                        if let Some(plate) = plates.last_mut() {
+                            plate.push((key, value));
+                        }
+                    }
                     b"metadata" if !in_plate => {
                         let key = crate::threemf::xml_attr(e, b"key")?.unwrap_or_default();
                         let value = crate::threemf::xml_attr(e, b"value")?.unwrap_or_default();
-                        let target = (part.as_mut().map(|(_, p)| (&mut p.name, &mut p.extruder)))
-                            .or_else(|| {
-                                object.as_mut().map(|(_, o)| (&mut o.name, &mut o.extruder))
-                            });
-                        if let Some((name, extruder)) = target {
+                        let target = (part
+                            .as_mut()
+                            .map(|(_, p)| (&mut p.name, &mut p.extruder, &mut p.settings)))
+                        .or_else(|| {
+                            object
+                                .as_mut()
+                                .map(|(_, o)| (&mut o.name, &mut o.extruder, &mut o.settings))
+                        });
+                        if let Some((name, extruder, settings)) = target {
                             match key.as_str() {
                                 "name" => *name = Some(value),
                                 "extruder" => {
                                     *extruder = value.trim().parse().ok().filter(|&e: &u32| e > 0)
                                 }
-                                _ => {}
+                                k if OWN_KEYS.contains(&k) => {}
+                                _ => settings.push((key, value)),
                             }
+                        }
+                    }
+                    b"mesh_stat" => {}
+                    other if !in_plate && (object.is_some() || part.is_some()) => {
+                        let name = String::from_utf8_lossy(other).into_owned();
+                        if !dropped.contains(&name) {
+                            dropped.push(name);
                         }
                     }
                     _ => {}
@@ -176,6 +249,7 @@ fn parse_model_settings(bytes: &[u8]) -> Result<HashMap<u32, ObjectSettings>> {
                     }
                 }
                 b"plate" => in_plate = false,
+                b"model_instance" => in_instance = false,
                 _ => {}
             },
             Event::Eof => break,
@@ -183,7 +257,7 @@ fn parse_model_settings(bytes: &[u8]) -> Result<HashMap<u32, ObjectSettings>> {
         }
         buf.clear();
     }
-    Ok(objects)
+    Ok((objects, dropped, plates))
 }
 
 fn apply_model_settings(package: &mut Package, settings: &HashMap<u32, ObjectSettings>) {
@@ -195,12 +269,14 @@ fn apply_model_settings(package: &mut Package, settings: &HashMap<u32, ObjectSet
             object.name.clone_from(name);
         }
         object.filament = s.extruder;
+        object.settings.clone_from(&s.settings);
         for (part, pid) in object.parts.iter_mut().zip(&ids.parts) {
             let Some(p) = s.parts.get(pid) else { continue };
             if let Some(name) = &p.name {
                 part.name.clone_from(name);
             }
             part.filament = p.extruder;
+            part.settings.clone_from(&p.settings);
             if let Some(sub) = &p.subtype {
                 part.kind = PartKind::of_orca(sub);
             }
@@ -249,7 +325,13 @@ fn fmt(v: f64) -> String {
     slicecraft_domain::geometry::format_number(v)
 }
 
-fn model_settings(package: &Package) -> String {
+/// The slot an object prints with. The slicers ignore a single part's own
+/// slot, so a one-part object takes its part's.
+pub fn object_slot(object: &slicecraft_domain::scene::Object) -> u32 {
+    object.slot()
+}
+
+fn model_settings(package: &Package, plate_settings: &[(String, String)]) -> String {
     let ids = assign_ids(&package.scene);
     let esc = |s: &str| quick_xml::escape::escape(s).into_owned();
     let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
@@ -263,8 +345,16 @@ fn model_settings(package: &Package) -> String {
         let _ = writeln!(
             x,
             "    <metadata key=\"extruder\" value=\"{}\"/>",
-            object.filament.unwrap_or(1)
+            object_slot(object)
         );
+        for (key, value) in &object.settings {
+            let _ = writeln!(
+                x,
+                "    <metadata key=\"{}\" value=\"{}\"/>",
+                esc(key),
+                esc(value)
+            );
+        }
         let several = object.parts.len() > 1;
         for (k, (part, pid)) in object.parts.iter().zip(&id.parts).enumerate() {
             let _ = writeln!(
@@ -290,11 +380,27 @@ fn model_settings(package: &Package) -> String {
             if let (true, Some(f)) = (several || part.kind != PartKind::Normal, part.filament) {
                 let _ = writeln!(x, "      <metadata key=\"extruder\" value=\"{f}\"/>");
             }
+            for (key, value) in &part.settings {
+                let _ = writeln!(
+                    x,
+                    "      <metadata key=\"{}\" value=\"{}\"/>",
+                    esc(key),
+                    esc(value)
+                );
+            }
             x.push_str("      <mesh_stat edges_fixed=\"0\" degenerate_facets=\"0\" facets_removed=\"0\" facets_reversed=\"0\" backwards_edges=\"0\"/>\n    </part>\n");
         }
         x.push_str("  </object>\n");
     }
     x.push_str("  <plate>\n    <metadata key=\"plater_id\" value=\"1\"/>\n    <metadata key=\"plater_name\" value=\"\"/>\n    <metadata key=\"locked\" value=\"false\"/>\n");
+    for (key, value) in plate_settings {
+        let _ = writeln!(
+            x,
+            "    <metadata key=\"{}\" value=\"{}\"/>",
+            esc(key),
+            esc(value)
+        );
+    }
     if package.attachment("Metadata/plate_1.png").is_some() {
         x.push_str("    <metadata key=\"thumbnail_file\" value=\"Metadata/plate_1.png\"/>\n");
     }
@@ -319,168 +425,67 @@ fn model_settings(package: &Package) -> String {
     x
 }
 
-/// Per-filament settings that are not named `filament_*`.
-const PER_FILAMENT: &[&str] = &[
-    "nozzle_temperature",
-    "nozzle_temperature_initial_layer",
-    "nozzle_temperature_range_low",
-    "nozzle_temperature_range_high",
-    "hot_plate_temp",
-    "hot_plate_temp_initial_layer",
-    "textured_plate_temp",
-    "textured_plate_temp_initial_layer",
-    "cool_plate_temp",
-    "cool_plate_temp_initial_layer",
-    "eng_plate_temp",
-    "eng_plate_temp_initial_layer",
-    "supertack_plate_temp",
-    "supertack_plate_temp_initial_layer",
-    "textured_cool_plate_temp",
-    "textured_cool_plate_temp_initial_layer",
-    "chamber_temperatures",
-    "fan_max_speed",
-    "fan_min_speed",
-    "fan_cooling_layer_time",
-    "close_fan_the_first_x_layers",
-    "full_fan_speed_layer",
-    "overhang_fan_speed",
-    "overhang_fan_threshold",
-    "slow_down_layer_time",
-    "slow_down_min_speed",
-    "slow_down_for_layer_cooling",
-    "temperature_vitrification",
-    "required_nozzle_HRC",
-    "pressure_advance",
-    "enable_pressure_advance",
-    "activate_air_filtration",
-    "during_print_exhaust_fan_speed",
-    "complete_print_exhaust_fan_speed",
-    "additional_cooling_fan_speed",
-    "default_filament_colour",
-    "reduce_fan_stop_start_freq",
-    "dont_slow_down_outer_wall",
-    "enable_overhang_bridge_fan",
-    "support_material_interface_fan_speed",
-    "internal_bridge_fan_speed",
-    "ironing_fan_speed",
-    "idle_temperature",
-];
+/// The project's slicer settings, when it has them.
+pub fn config(project: &Project) -> Result<Option<Config>> {
+    project
+        .package
+        .attachment(PROJECT_SETTINGS)
+        .map(|bytes| {
+            serde_json::from_slice(bytes)
+                .context("Metadata/project_settings.config is not a JSON object")
+        })
+        .transpose()
+}
 
-/// Resize every per-filament list of `config` to `filaments` and write their
-/// colours, types, and presets.
-pub fn set_filaments(config: &mut Map<String, Value>, filaments: &[Filament]) {
-    let n = filaments.len().max(1);
-    let old = config
-        .get("filament_settings_id")
-        .and_then(Value::as_array)
-        .map_or(1, Vec::len)
-        .max(1);
-    let keys: Vec<String> = config
-        .keys()
-        .filter(|k| {
-            (k.starts_with("filament_") && k.as_str() != "filament_map_mode")
-                || PER_FILAMENT.contains(&k.as_str())
-        })
-        .cloned()
-        .collect();
-    for key in keys {
-        if let Some(Value::Array(values)) = config.get_mut(&key) {
-            if values.is_empty() {
-                continue;
-            }
-            let first = values[0].clone();
-            values.resize(n, first);
-        }
-    }
-    let strings = |f: &dyn Fn(&Filament) -> String| -> Value {
-        Value::Array(filaments.iter().map(|x| json!(f(x))).collect())
-    };
-    let default_preset = config
-        .get("filament_settings_id")
-        .and_then(|v| v.get(0))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    config.insert("filament_colour".into(), strings(&|f| f.color.hex()));
-    config.insert("filament_type".into(), strings(&|f| f.material.clone()));
-    config.insert(
-        "filament_settings_id".into(),
-        strings(&|f| f.preset.clone().unwrap_or_else(|| default_preset.clone())),
-    );
-    // Purge volumes: keep the old matrix where it reaches, 280 mm³ elsewhere.
-    let matrix: Vec<String> = config
-        .get("flush_volumes_matrix")
-        .and_then(Value::as_array)
-        .map(|v| {
-            v.iter()
-                .map(|x| x.as_str().unwrap_or("280").to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut flush = Vec::with_capacity(n * n);
-    for r in 0..n {
-        for c in 0..n {
-            let kept = (r < old && c < old)
-                .then(|| matrix.get(r * old + c).cloned())
-                .flatten();
-            flush.push(json!(kept.unwrap_or_else(|| if r == c {
-                "0".into()
-            } else {
-                "280".into()
-            })));
-        }
-    }
-    config.insert("flush_volumes_matrix".into(), Value::Array(flush));
-    config.insert(
-        "flush_volumes_vector".into(),
-        Value::Array(vec![json!("140"); n * 2]),
-    );
-    for key in ["different_settings_to_system", "inherits_group"] {
-        if let Some(Value::Array(v)) = config.get_mut(key) {
-            if v.len() >= 2 {
-                let printer = v.pop().unwrap_or(json!(""));
-                let filament = v.get(1).cloned().unwrap_or(json!(""));
-                v.truncate(1);
-                v.extend(std::iter::repeat_n(filament, n));
-                v.push(printer);
-            }
-        }
-    }
+/// Replace the project's slicer settings, and read its slots from them.
+pub fn set_config(project: &mut Project, config: &Config) -> Result<()> {
+    let text = serde_json::to_string_pretty(&Value::Object(config.clone()))?;
+    project
+        .package
+        .set_attachment(PROJECT_SETTINGS, text.into_bytes());
+    read_project_settings(project, &Value::Object(config.clone()));
+    Ok(())
 }
 
 /// Write `project` as a project 3MF. `plate_png` is the plate picture the
 /// slicer shows, large then small.
-pub fn write(project: &Project, path: &Path, plate_png: Option<(Vec<u8>, Vec<u8>)>) -> Result<()> {
+/// `application` is what the project says made it, for example
+/// `ElegooSlicer-1.5.3.5`: the slicer that opens it must not be older.
+pub fn write(
+    project: &Project,
+    path: &Path,
+    plate_png: Option<(Vec<u8>, Vec<u8>)>,
+    application: &str,
+) -> Result<()> {
     let mut package = project.package.clone();
     package.attachments.retain(|(name, _)| !stale(name));
     if let Some((large, small)) = plate_png {
         package.set_attachment("Metadata/plate_1.png", large);
         package.set_attachment("Metadata/plate_1_small.png", small);
     }
-    if let Some(bytes) = package.attachment(PROJECT_SETTINGS) {
-        let mut config: Map<String, Value> = serde_json::from_slice(bytes)
-            .context("Metadata/project_settings.config is not a JSON object")?;
-        if !project.filaments.is_empty() {
-            set_filaments(&mut config, &project.filaments);
-        }
-        let text = serde_json::to_string_pretty(&Value::Object(config))?;
-        package.set_attachment(PROJECT_SETTINGS, text.into_bytes());
-    }
-    if project.filaments.is_empty() {
+    // With slicer settings the slots live there; without, in slicecraft's record.
+    if project.filaments.is_empty() || package.attachment(PROJECT_SETTINGS).is_some() {
         package.remove_attachment(SLICECRAFT);
     } else {
         let record = json!({"filaments": project.filaments});
         package.set_attachment(SLICECRAFT, serde_json::to_vec_pretty(&record)?);
     }
-    let settings = model_settings(&package);
+    let settings = model_settings(&package, &project.plate_settings);
     package.set_attachment(MODEL_SETTINGS, settings.into_bytes());
     let scene = &mut package.scene;
     scene
         .metadata
-        .retain(|(k, _)| k != "Application" && k != "BambuStudio:3mfVersion" && k != "slicecraft");
+        // An `OrcaSlicer` tag overrides the version check, so one kept from
+        // a newer slicer would make the project unreadable.
+        .retain(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "Application" | "OrcaSlicer" | "BambuStudio:3mfVersion" | "slicecraft"
+            )
+        });
     scene
         .metadata
-        .insert(0, ("Application".into(), APPLICATION.into()));
+        .insert(0, ("Application".into(), application.into()));
     scene
         .metadata
         .insert(1, ("BambuStudio:3mfVersion".into(), "1".into()));
@@ -491,9 +496,10 @@ pub fn write(project: &Project, path: &Path, plate_png: Option<(Vec<u8>, Vec<u8>
 }
 
 /// Copy the settings of a slicer-saved project into `project`: the project
-/// config and any embedded user presets.
+/// config and any embedded user presets. The slots become the template's;
+/// change them with [`settings::set_filaments`] and [`set_config`].
 pub fn adopt_template(project: &mut Project, template: &Path) -> Result<()> {
-    let t = read_package(template).with_context(|| format!("template {}", template.display()))?;
+    let t = read_raw(template).with_context(|| format!("template {}", template.display()))?;
     let mut found = false;
     for (name, bytes) in &t.attachments {
         let preset = name.starts_with("Metadata/")
@@ -516,19 +522,16 @@ pub fn adopt_template(project: &mut Project, template: &Path) -> Result<()> {
             .attachment(PROJECT_SETTINGS)
             .unwrap_or(b"{}"),
     )?;
-    let keep = std::mem::take(&mut project.filaments);
     read_project_settings(project, &config);
-    if !keep.is_empty() {
-        project.filaments = keep;
-    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slicecraft_domain::fdm::Color;
     use slicecraft_domain::mesh::Mesh;
-    use slicecraft_domain::scene::{Object, Part, Scene};
+    use slicecraft_domain::scene::{Object, Part, PartKind, Scene};
 
     fn temp(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("slicecraft-orca-{}", std::process::id()));
@@ -540,13 +543,21 @@ mod tests {
     fn filaments_and_parts_survive_a_round_trip() {
         let mut body = Object::from_mesh("Body", Mesh::cuboid([0.0; 3], [20.0; 3]));
         body.filament = Some(2);
+        body.settings.push(("enable_support".into(), "1".into()));
         body.parts.push(Part {
             name: "Logo".into(),
             mesh: Mesh::cuboid([5.0, 5.0, 20.0], [15.0, 15.0, 21.0]),
             filament: Some(4),
+            settings: vec![("source_file".into(), "logo.stl".into())],
             ..Part::default()
         });
-        let config = json!({
+        body.parts.push(Part {
+            name: "Blocker".into(),
+            mesh: Mesh::cuboid([0.0; 3], [2.0; 3]),
+            kind: PartKind::SupportBlocker,
+            ..Part::default()
+        });
+        let start = json!({
             "printer_settings_id": "Elegoo Centauri Carbon 2 0.4 nozzle",
             "filament_settings_id": ["Elegoo PLA @ECC2"],
             "filament_colour": ["#FFFFFF"],
@@ -563,8 +574,12 @@ mod tests {
             },
             ..Package::default()
         };
-        package.set_attachment(PROJECT_SETTINGS, serde_json::to_vec(&config).unwrap());
+        package.set_attachment(PROJECT_SETTINGS, serde_json::to_vec(&start).unwrap());
         package.set_attachment("Metadata/plate_1.gcode", b"G1".to_vec());
+        package.set_attachment(
+            MODEL_SETTINGS,
+            br#"<config><plate><metadata key="plater_id" value="1"/><metadata key="filament_map_mode" value="Manual"/><model_instance><metadata key="object_id" value="9"/></model_instance></plate><plate><metadata key="plater_id" value="2"/></plate></config>"#.to_vec(),
+        );
         let filaments: Vec<Filament> = ["#FFFFFF", "#000000", "#FF0000", "#0000FF"]
             .iter()
             .enumerate()
@@ -575,19 +590,38 @@ mod tests {
                 preset: None,
             })
             .collect();
-        let project = Project {
+        let mut project = Project {
             package,
-            filaments,
+            plate_settings: vec![("filament_map_mode".into(), "Manual".into())],
             ..Project::default()
         };
+        let mut cfg = config(&project).unwrap().unwrap();
+        settings::set_filaments(&mut cfg, &filaments, &|_| None, &[]);
+        set_config(&mut project, &cfg).unwrap();
         let path = temp("p.3mf");
-        write(&project, &path, Some((vec![1], vec![2]))).unwrap();
+        write(
+            &project,
+            &path,
+            Some((vec![1], vec![2])),
+            DEFAULT_APPLICATION,
+        )
+        .unwrap();
         let back = read(&path).unwrap();
         let o = &back.package.scene.objects[0];
         assert_eq!(o.name, "Body");
         assert_eq!(o.filament, Some(2));
         assert_eq!(o.parts[1].filament, Some(4));
         assert_eq!(o.parts[1].name, "Logo");
+        assert_eq!(
+            o.settings,
+            vec![("enable_support".to_string(), "1".to_string())]
+        );
+        assert_eq!(o.parts[1].settings[0].1, "logo.stl");
+        assert_eq!(o.parts[2].kind, PartKind::SupportBlocker);
+        assert_eq!(
+            back.plate_settings,
+            vec![("filament_map_mode".to_string(), "Manual".to_string())]
+        );
         assert_eq!(back.filaments.len(), 4);
         assert_eq!(back.filaments[2].color.hex(), "#FF0000");
         assert_eq!(
@@ -597,7 +631,7 @@ mod tests {
         assert!(back.package.attachment("Metadata/plate_1.gcode").is_none());
         assert_eq!(
             back.package.scene.metadata("Application"),
-            Some(APPLICATION)
+            Some(DEFAULT_APPLICATION)
         );
         let cfg: Value =
             serde_json::from_slice(back.package.attachment(PROJECT_SETTINGS).unwrap()).unwrap();
@@ -610,7 +644,7 @@ mod tests {
         let mut bare = back.clone();
         bare.package.remove_attachment(PROJECT_SETTINGS);
         let path2 = temp("bare.3mf");
-        write(&bare, &path2, None).unwrap();
+        write(&bare, &path2, None, DEFAULT_APPLICATION).unwrap();
         assert_eq!(read(&path2).unwrap().filaments[3].color.hex(), "#0000FF");
         let _ = std::fs::remove_file(path);
     }

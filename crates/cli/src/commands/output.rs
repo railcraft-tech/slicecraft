@@ -50,7 +50,9 @@ impl CommandOutput {
             } if frontend == Frontend::Mcp => self.attach(*artifact),
             Product::File { artifact, target } => match write_file(&artifact, &target) {
                 Ok(Written::Stdout(text)) => self.print(&text),
-                Ok(Written::Path(path)) => self.stderr.push_str(&wrote(&path)),
+                Ok(Written::Path(path, replaced)) => {
+                    self.stderr.push_str(&written(&path, replaced))
+                }
                 Err(err) => self.fail(&format!("{err:#}")),
             },
         }
@@ -196,6 +198,20 @@ pub enum Target {
 }
 
 impl Target {
+    /// [`Target::of`], refusing a path that is one of `inputs`.
+    pub fn guarded(
+        cwd: &Path,
+        output: Option<&Path>,
+        default: impl AsRef<Path>,
+        inputs: &[&Path],
+    ) -> Result<Self> {
+        let target = Self::of(cwd, output, default);
+        if let Self::Default(path) | Self::Given(path) = &target {
+            refuse_overwrite(path, inputs)?;
+        }
+        Ok(target)
+    }
+
     pub fn of(cwd: &Path, output: Option<&Path>, default: impl AsRef<Path>) -> Self {
         match output {
             Some(path) if path == Path::new("-") => Self::Stdout,
@@ -318,7 +334,8 @@ impl Artifact {
 
 pub enum Written {
     Stdout(String),
-    Path(PathBuf),
+    /// The path, and whether a file was there before.
+    Path(PathBuf, bool),
 }
 
 /// Write `artifact` to `target`. An inline artifact goes under its own name
@@ -345,13 +362,72 @@ pub fn write_file(artifact: &Artifact, target: &Target) -> Result<Written> {
             fs::create_dir_all(parent)?;
         }
     }
+    let replaced = path.exists();
     fs::write(path, &artifact.bytes).with_context(|| format!("cannot write {}", path.display()))?;
-    Ok(Written::Path(path.clone()))
+    Ok(Written::Path(path.clone(), replaced))
 }
 
 /// The note for a written file, the same wherever a file is written.
 pub fn wrote(path: &Path) -> String {
     format!("Wrote {}\n", path.display())
+}
+
+/// The note for a file written over `replaced` (whether one was there
+/// before): `Replaced <path>` says an earlier file is gone.
+pub fn written(path: &Path, replaced: bool) -> String {
+    if replaced {
+        format!("Replaced {}\n", path.display())
+    } else {
+        wrote(path)
+    }
+}
+
+/// Refuse to write `output` over any file the command reads. Paths are
+/// compared as the files they name, so `a/../x`, a symbolic link, or a hard
+/// link to an input are caught as well as the same text.
+pub fn refuse_overwrite(output: &Path, inputs: &[&Path]) -> Result<()> {
+    let out = same_file_key(output);
+    for input in inputs {
+        let hit = match (&out, same_file_key(input)) {
+            (Some(a), Some(b)) => *a == b,
+            _ => false,
+        } || canonical(output).is_some_and(|o| canonical(input).is_some_and(|i| o == i));
+        if hit {
+            bail!(
+                "the output {} is {}, which this command reads: write to a new file",
+                output.display(),
+                input.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What makes two paths the same file: device and inode on Unix.
+fn same_file_key(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(path).ok()?;
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The canonical path, also for a file that does not exist yet.
+fn canonical(path: &Path) -> Option<PathBuf> {
+    if let Ok(p) = fs::canonicalize(path) {
+        return Some(p);
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Some(fs::canonicalize(parent).ok()?.join(path.file_name()?))
 }
 
 /// Join `path` onto `cwd` when it is relative. `-` stays `-`.
@@ -399,6 +475,23 @@ impl Drop for ScratchDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_input_cannot_be_the_output_by_any_name() {
+        let dir = ScratchDir::new("overwrite");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.3mf"), b"x").unwrap();
+        let input = dir.join("a.3mf");
+        assert!(refuse_overwrite(&dir.join("sub/../a.3mf"), &[&input]).is_err());
+        assert!(refuse_overwrite(&dir.join("b.3mf"), &[&input]).is_ok());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&input, dir.join("link.3mf")).unwrap();
+            assert!(refuse_overwrite(&dir.join("link.3mf"), &[&input]).is_err());
+            fs::hard_link(&input, dir.join("hard.3mf")).unwrap();
+            assert!(refuse_overwrite(&dir.join("hard.3mf"), &[&input]).is_err());
+        }
+    }
 
     #[test]
     fn files_go_to_their_target_and_binary_refuses_stdout() {

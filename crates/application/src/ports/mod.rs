@@ -4,7 +4,9 @@
 mod files;
 mod render;
 mod resin;
+mod slicer;
 
 pub use files::MeshFiles;
 pub use render::PreviewRenderer;
 pub use resin::{LayerEncoder, LayerRecord, ResinFiles, SliceInfo, SliceReader, SliceWriter};
+pub use slicer::{FdmSlicer, PresetKind, SliceRun};

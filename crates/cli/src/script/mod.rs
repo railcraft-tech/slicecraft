@@ -20,7 +20,7 @@ use std::time::Duration;
 use rhai::{Dynamic, EvalAltResult, Position, Scope};
 
 use crate::commands::output::{
-    write_file, wrote, Artifact, Frontend, Outcome, Product, ScratchDir, Target,
+    write_file, written, Artifact, Frontend, Outcome, Product, ScratchDir, Target, Written,
 };
 
 pub use api::describe;
@@ -122,7 +122,8 @@ impl Session {
     }
 
     /// A path a script names, inside the project directory. An absolute path,
-    /// or one that climbs out with `..`, is refused.
+    /// one that climbs out with `..`, or one that leaves through a symbolic
+    /// link is refused.
     pub fn path(&self, path: &str) -> Result<PathBuf, String> {
         let relative = Path::new(path);
         let escapes = relative.components().any(|part| {
@@ -136,7 +137,25 @@ impl Session {
                 "'{path}' is not a path inside the project directory"
             ));
         }
-        Ok(self.cwd.join(relative))
+        let joined = self.cwd.join(relative);
+        // A symbolic link inside the directory may point out of it: check
+        // where the deepest existing part of the path really is.
+        let root =
+            std::fs::canonicalize(&self.cwd).map_err(|e| format!("{}: {e}", self.cwd.display()))?;
+        let mut existing = joined.as_path();
+        while !existing.exists() {
+            match existing.parent() {
+                Some(p) => existing = p,
+                None => break,
+            }
+        }
+        let real = std::fs::canonicalize(existing).map_err(|e| format!("{path}: {e}"))?;
+        if !real.starts_with(&root) {
+            return Err(format!(
+                "'{path}' leads out of the project directory through a link"
+            ));
+        }
+        Ok(joined)
     }
 
     pub fn charge(&self, bytes: usize) -> Result<(), String> {
@@ -217,8 +236,11 @@ impl Session {
         if self.frontend == Frontend::Cli {
             return Ok(Target::Given(path));
         }
-        write_file(artifact, &Target::Given(path.clone())).map_err(|err| format!("{err:#}"))?;
-        self.note(&wrote(&path));
+        if let Written::Path(path, replaced) =
+            write_file(artifact, &Target::Given(path.clone())).map_err(|err| format!("{err:#}"))?
+        {
+            self.note(&written(&path, replaced));
+        }
         Ok(Target::Inline)
     }
 

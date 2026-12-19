@@ -73,6 +73,19 @@ fn scripts_stay_inside_the_directory_and_cannot_eval() {
     assert_eq!(eval(&dir, "script_run()").code, 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_directory_is_refused() {
+    let dir = crate::commands::output::ScratchDir::new("script-link");
+    std::os::unix::fs::symlink("/etc", dir.join("lnk")).unwrap();
+    let out = eval(&dir, r#"read_text("lnk/hostname")"#);
+    assert_eq!(out.code, 1);
+    assert!(out.notes.contains("through a link"), "{}", out.notes);
+    let w = eval(&dir, r#"write_text("lnk/x", "no")"#);
+    assert_eq!(w.code, 1);
+    assert_eq!(eval(&dir, r#"write_text("fine/y.txt", "yes")"#).code, 0);
+}
+
 #[test]
 fn every_entry_and_tool_is_documented() {
     for entry in EXPOSED {

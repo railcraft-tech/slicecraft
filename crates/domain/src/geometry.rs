@@ -178,6 +178,28 @@ impl Transform {
         ]
     }
 
+    /// The transform that undoes this one, when it is not singular.
+    pub fn inverse(&self) -> Option<Self> {
+        let d = self.determinant();
+        if d.abs() < 1e-12 {
+            return None;
+        }
+        let m = &self.m;
+        let mut inv = Self::IDENTITY;
+        for r in 0..3 {
+            for c in 0..3 {
+                let (r1, r2) = ((c + 1) % 3, (c + 2) % 3);
+                let (c1, c2) = ((r + 1) % 3, (r + 2) % 3);
+                inv.m[r][c] = (m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1]) / d;
+            }
+        }
+        let t = m[3];
+        for c in 0..3 {
+            inv.m[3][c] = -(t[0] * inv.m[0][c] + t[1] * inv.m[1][c] + t[2] * inv.m[2][c]);
+        }
+        Some(inv)
+    }
+
     pub fn determinant(&self) -> f64 {
         let m = &self.m;
         m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
@@ -245,6 +267,16 @@ mod tests {
     fn then_applies_left_first() {
         let t = Transform::scale([2.0, 2.0, 2.0]).then(&Transform::translation([1.0, 0.0, 0.0]));
         assert!(close(t.apply([1.0, 1.0, 1.0]), [3.0, 2.0, 2.0]));
+    }
+
+    #[test]
+    fn inverse_undoes() {
+        let t = Transform::rotation_deg([10.0, 20.0, 30.0])
+            .then(&Transform::scale([2.0, 1.0, 0.5]))
+            .then(&Transform::translation([5.0, -6.0, 7.0]));
+        let back = t.then(&t.inverse().unwrap()).apply([1.0, 2.0, 3.0]);
+        assert!(close(back, [1.0, 2.0, 3.0]), "{back:?}");
+        assert!(Transform::scale([0.0, 1.0, 1.0]).inverse().is_none());
     }
 
     #[test]

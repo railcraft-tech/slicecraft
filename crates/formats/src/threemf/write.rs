@@ -158,9 +158,10 @@ pub fn write<W: Write + Seek>(package: &Package, layout: Layout, out: W) -> Resu
         };
         writeln!(
             w,
-            "  <item objectid=\"{}\"{uuid}{} printable=\"1\"/>",
+            "  <item objectid=\"{}\"{uuid}{} printable=\"{}\"/>",
             ids[i].object,
-            transform_attr(&object.transform)
+            transform_attr(&object.transform),
+            u8::from(!object.unprintable)
         )?;
     }
     w.write_all(b" </build>\n</model>\n")?;
@@ -208,6 +209,11 @@ fn write_mesh_object(w: &mut impl Write, id: u32, part: &Part, uuid: &str) -> Re
     }
     w.write_all(b"    </vertices>\n    <triangles>\n")?;
     let mut paint = part.paint.iter().peekable();
+    let mut others: Vec<_> = part
+        .other_paint
+        .iter()
+        .map(|(_, l)| l.iter().peekable())
+        .collect();
     for (t, tri) in triangles.iter().enumerate() {
         write!(
             w,
@@ -219,6 +225,14 @@ fn write_mesh_object(w: &mut impl Write, id: u32, part: &Part, uuid: &str) -> Re
         }
         if let Some((_, code)) = paint.next_if(|(i, _)| *i as usize == t) {
             write!(w, " paint_color=\"{}\"", escape(code))?;
+        }
+        for ((name, _), at) in part.other_paint.iter().zip(others.iter_mut()) {
+            while at.peek().is_some_and(|(i, _)| (*i as usize) < t) {
+                at.next();
+            }
+            if let Some((_, code)) = at.next_if(|(i, _)| *i as usize == t) {
+                write!(w, " {name}=\"{}\"", escape(code))?;
+            }
         }
         w.write_all(b"/>\n")?;
     }

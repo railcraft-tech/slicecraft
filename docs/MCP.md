@@ -13,17 +13,20 @@
 | `mesh_info` | yes | Size, bounds, volume, area, closed-mesh check per object |
 | `mesh_transform` | no | `step`: `scale=2`, `rotate=0,0,90`, `translate=…`, `mirror=x`, `center`, `drop`, into a new file |
 | `mesh_convert` | no | STL ↔ 3MF |
-| `mesh_render` | yes | Shaded PNG (`view` iso, top, front, right; `size`) |
+| `mesh_render` | no (writes the PNG unless `output` is `inline`) | Shaded PNG (`view` iso, top, front, right; `size`) |
 | `resin_slice` | no | STL/3MF → `.goo` / `.ctb`; `set: ["exposure=2.5"]`, `printer`, `keep_position`, `threads` |
 | `resin_info` | yes | Slice file header, settings, time, resin; `layers` for the per-layer table |
-| `resin_layer` | yes | One layer as PNG; negative `index` from the top; `crop` auto/full/box; `step` |
-| `resin_preview` | yes | The stored preview |
+| `resin_layer` | no (writes the PNG unless `output` is `inline`) | One layer as PNG; negative `index` from the top; `crop` auto/full/box; `step` |
+| `resin_preview` | no (writes the PNG unless `output` is `inline`) | The stored preview |
 | `resin_edit` | no | New settings or the other format, layer by layer |
 | `resin_settings` | yes | Setting keys, values, and units |
-| `fdm_project` | no | Project 3MF from `file@slot` inputs, `filament` slots, optional `template`, arranged |
-| `fdm_info` | yes | Presets, slots, objects, parts, paint |
+| `fdm_project` | no | Project 3MF: `FILE[@SLOT][:TYPE]` objects, `NAME=PART + PART` multi-part objects, `objects` structured, `filament` slots (`MATERIAL:COLOR[:PRESET]`), `template` or stock `nozzle`/`process`, arranged; warnings |
+| `fdm_settings` | no | Other settings on a project, objects kept: `template`, `nozzle`, `process`, `filament`, `set` |
+| `fdm_info` | yes | Key settings, slots, objects, parts with types and overrides, paint, warnings; `diff` against another project |
+| `fdm_edit` | no | `rename`, `type`, `set` per object or part, `add` parts from files, `remove` |
 | `fdm_assign` | no | `OBJECT=SLOT`, `OBJECT/PART=SLOT` |
 | `fdm_paint` | no | Paint by `z` band, `box`, `facing`, with `subdivide` |
+| `fdm_slice` | no | Slice with the installed ElegooSlicer/OrcaSlicer: G-code with thumbnail, time, filament per slot, slicer warnings |
 | `fdm_thumbnail` | no | 144 x 144 PNG block into G-code (edits that file) |
 | `script_run` | no | Rhai with every other tool as a function |
 | `script_list` | yes | Scripts named in `slicecraft.yaml` |

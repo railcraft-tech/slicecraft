@@ -37,7 +37,10 @@ fn job(plate: Plate, settings: ResinSettings) -> SliceJob {
 fn both_formats_write_what_they_read() {
     let machine = saturn4_ultra_16k();
     let plate = machine.resin().unwrap().plate;
-    let settings = machine.resin().unwrap().defaults.clone();
+    let mut settings = machine.resin().unwrap().defaults.clone();
+    // Bottom waits differ from the normal ones and must survive both formats.
+    settings.bottom_wait_before_cure = 8.0;
+    settings.bottom_wait_after_cure = 3.0;
     for format in [ResinFormat::Goo, ResinFormat::Ctb] {
         let path = temp(&format!("round.{}", format.extension()));
         let job = job(plate, settings.clone());
@@ -87,6 +90,8 @@ fn both_formats_write_what_they_read() {
         assert_eq!(s.lift_height2, 0.0);
         assert_eq!(s.wait_before_cure, settings.wait_before_cure, "{format:?}");
         assert_eq!(s.bottom_layers, settings.bottom_layers);
+        assert_eq!(s.bottom_wait_before_cure, 8.0, "{format:?}");
+        assert_eq!(s.bottom_wait_after_cure, 3.0, "{format:?}");
         for i in [0u32, 4] {
             let mut runs = Runs::default();
             reader.decode_layer(i, &mut runs).unwrap();
@@ -101,4 +106,23 @@ fn both_formats_write_what_they_read() {
         assert!(previews[0].rgb.iter().any(|&v| v > 0));
         let _ = std::fs::remove_file(&path);
     }
+}
+
+#[test]
+fn a_damaged_header_is_an_error_not_a_crash() {
+    let path = temp("damaged.goo");
+    let machine = saturn4_ultra_16k();
+    let plate = machine.resin().unwrap().plate;
+    let job = job(plate, machine.resin().unwrap().defaults.clone());
+    let store = ResinFileStore;
+    let mut writer = store.create(&path, ResinFormat::Goo).unwrap();
+    writer.begin(&job).unwrap();
+    writer.finish(&job, &SliceSummary::default()).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    // The layer count, big-endian at 195310.
+    bytes[195_310..195_314].copy_from_slice(&u32::MAX.to_be_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    let err = store.open(&path).err().expect("refused");
+    assert!(err.to_string().contains("cannot hold"), "{err}");
+    let _ = std::fs::remove_file(&path);
 }

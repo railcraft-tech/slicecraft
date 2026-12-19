@@ -188,8 +188,8 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "mesh_render",
-            description: "A shaded picture of an STL or 3MF from iso, top, front, or right. With output inline the PNG comes back in the response.",
-            read_only: true,
+            description: "A shaded picture of an STL or 3MF from iso, top, front, or right. A project 3MF is drawn in its filament colours (objects, parts, and paint by slot), so slot assignments can be checked; modifiers and blockers are not drawn. With output inline the PNG comes back in the response.",
+            read_only: false,
             returns: Returns::Picture,
             input_schema: schema(
                 json!({
@@ -240,7 +240,7 @@ fn registry() -> Vec<Tool> {
         tool! {
             name: "resin_layer",
             description: "One layer of a .goo or .ctb as a greyscale PNG. Inline output crops to the lit area and shrinks to 2048 px unless crop and step say otherwise.",
-            read_only: true,
+            read_only: false,
             returns: Returns::Picture,
             input_schema: schema(
                 json!({
@@ -257,7 +257,7 @@ fn registry() -> Vec<Tool> {
         tool! {
             name: "resin_preview",
             description: "The preview picture stored in a .goo or .ctb file, as PNG.",
-            read_only: true,
+            read_only: false,
             returns: Returns::Picture,
             input_schema: schema(
                 json!({
@@ -303,37 +303,101 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "fdm_project",
-            description: "Build an OrcaSlicer/ElegooSlicer project 3MF for a multi-filament FDM printer (Centauri Carbon 2 with CANVAS, 4 slots): objects from STL/3MF files, each on a filament slot, arranged on the plate. Opens in the slicer with the per-object filaments set.",
+            description: "Build an OrcaSlicer/ElegooSlicer project 3MF for a multi-filament FDM printer (Centauri Carbon 2 with CANVAS, 4 slots). Each input is an object; NAME=PART + PART makes one object of co-registered parts (inlays, modifiers, support blockers), each on its own slot. A slicer-saved 3MF keeps its objects, parts, slots, part types, and per-object settings. Settings come from template, else from the input project, else from the installed slicer's stock presets for nozzle and process. Objects are arranged on the bed as whole objects. The report lists key settings and warnings (floating, off the bed, overlapping, slots without filament).",
             read_only: false,
             returns: Returns::Data(data::<fdm::ProjectReport>),
             input_schema: schema(
                 json!({
-                    "input": {"type": "array", "items": {"type": "string"}, "description": "STL or 3MF files. Append @N to put a file on filament slot N, for example [\"body.stl@1\", \"logo.stl@3\"]."},
-                    "output": {"type": "string", "description": "The project .3mf."},
+                    "input": {"type": "array", "items": {"type": "string"}, "description": "Objects. FILE[@SLOT][:TYPE] is one object per object in the file; NAME=PART + PART ... is one object of parts, each PART being FILE[@SLOT][:TYPE] with TYPE normal, modifier, support_blocker, support_enforcer, or negative. Parts keep their coordinates relative to each other. Example: [\"Lid=lid.stl@1 + inlay_white.stl@2 + inlay_red.stl@4\", \"Bottom=bottom.stl@1 + logo.stl@2 + screws.stl:support_blocker\"]."},
+                    "objects": {
+                        "type": "array",
+                        "description": "The same as input, structured. Each object has parts, each with file and optional slot, type, and name.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "description": "Object name."},
+                                "parts": {"type": "array", "description": "Parts.", "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "file": {"type": "string", "description": "STL or 3MF."},
+                                        "slot": {"type": "integer", "description": "Filament slot, 1-based."},
+                                        "type": {"type": "string", "enum": ["normal", "modifier", "support_blocker", "support_enforcer", "negative"], "description": "What the part is for."},
+                                        "name": {"type": "string", "description": "Part name."}
+                                    },
+                                    "required": ["file"]
+                                }}
+                            },
+                            "required": ["parts"]
+                        }
+                    },
+                    "output": {"type": "string", "description": "The project .3mf. An existing file is replaced, and the report says so."},
                     "printer": {"type": "string", "description": "Printer id. Defaults to fdm.printer in slicecraft.yaml, then centauri-carbon-2."},
-                    "filament": {"type": "array", "items": {"type": "string"}, "description": "Slots as MATERIAL:COLOR, for example [\"PLA:#FFFFFF\", \"PLA:black\"]. Defaults to fdm.filaments in slicecraft.yaml."},
-                    "template": {"type": "string", "description": "A project 3MF saved by the slicer for this printer; its print, printer, and filament settings are copied."},
-                    "arrange": {"type": "boolean", "description": "Arrange the objects in a grid on the bed. Defaults to true; false keeps their positions."},
+                    "nozzle": {"type": "number", "description": "Nozzle diameter, mm: 0.2, 0.4, 0.6, or 0.8. Picks the slicer's stock printer and process presets. Defaults to 0.4."},
+                    "process": {"type": "string", "description": "A process preset name instead of the nozzle's default, for example \"0.12mm Fine @Elegoo CC2 0.4 nozzle\"."},
+                    "filament": {"type": "array", "items": {"type": "string"}, "description": "Slots in order as MATERIAL:COLOR[:PRESET], for example [\"PLA:#1A1A1A\", \"PLA:white:Elegoo PLA Matte @ECC2\"]. With a template, slot i keeps the template's slot i preset and only colour and material change unless a preset is given. Defaults to fdm.filaments in slicecraft.yaml."},
+                    "template": {"type": "string", "description": "A project 3MF saved by the slicer; its printer, process, and filament settings (custom presets included) are copied."},
+                    "arrange": {"type": "boolean", "description": "Arrange objects on the bed. Defaults to true; false keeps their coordinates (the bed is 0..256 mm, not centred)."},
                     "spacing": {"type": "number", "description": "Gap between arranged objects, mm. Defaults to 5."},
                     "format": format_property()
                 }),
-                &["input", "output"],
+                &["output"],
             ),
             run: |cwd, args: fdm::ProjectArgs| fdm::project(cwd, &args),
         },
         tool! {
+            name: "fdm_settings",
+            description: "Give an existing project 3MF other slicer settings, keeping its objects, parts, slots, part types, paint, and per-object settings: from a template project, from the installed slicer's stock presets (nozzle, process), new filaments, or single settings with set. The prime tower is moved onto free bed when it would leave it.",
+            read_only: false,
+            returns: Returns::Data(data::<fdm::ProjectReport>),
+            input_schema: schema(
+                json!({
+                    "input": {"type": "string", "description": "A .3mf project."},
+                    "output": {"type": "string", "description": "The new .3mf."},
+                    "template": {"type": "string", "description": "A project 3MF saved by the slicer whose settings to use."},
+                    "nozzle": {"type": "number", "description": "Nozzle diameter, mm, for stock presets."},
+                    "process": {"type": "string", "description": "A process preset name for stock presets."},
+                    "filament": {"type": "array", "items": {"type": "string"}, "description": "Slots in order as MATERIAL:COLOR[:PRESET]. Alone, it changes only the filaments."},
+                    "set": {"type": "array", "items": {"type": "string"}, "description": "Project settings as KEY=VALUE, applied last, for example [\"wipe_tower_y=150\", \"enable_support=1\", \"layer_height=0.16\"]. A list setting takes comma-separated values or one value for all."},
+                    "format": format_property()
+                }),
+                &["input", "output"],
+            ),
+            run: |cwd, args: fdm::SettingsArgs| fdm::settings_cmd(cwd, &args),
+        },
+        tool! {
             name: "fdm_info",
-            description: "Read a project 3MF: printer, filament slots and colours, objects and parts with their filament, painted triangles, and plates.",
+            description: "Read a project 3MF: key slicer settings (nozzle, layer height, walls, infill, supports, prime tower, ironing, bed), filament slots, objects and parts with their slots, types, and per-object settings, painted triangles, and warnings. diff lists the settings that differ from another project.",
             read_only: true,
             returns: Returns::Data(data::<fdm::ProjectReport>),
             input_schema: schema(
                 json!({
                     "input": {"type": "string", "description": "A .3mf project."},
+                    "diff": {"type": "string", "description": "Another .3mf project to compare settings with."},
                     "format": format_property()
                 }),
                 &["input"],
             ),
             run: |cwd, args: fdm::InfoArgs| fdm::info(cwd, &args),
+        },
+        tool! {
+            name: "fdm_edit",
+            description: "Edit a project 3MF's objects and parts and write a new file: rename, change a part's type (modifier, support blocker, ...), set per-object or per-part settings (supports or ironing on one object), add parts from files where they are, remove parts or objects. Targets are OBJECT or OBJECT/PART by index or name, as fdm_info lists them. Renames apply first, and other targets may use the old or the new names; removals apply last.",
+            read_only: false,
+            returns: Returns::Data(data::<fdm::ProjectReport>),
+            input_schema: schema(
+                json!({
+                    "input": {"type": "string", "description": "A .3mf project."},
+                    "output": {"type": "string", "description": "The new .3mf."},
+                    "rename": {"type": "array", "items": {"type": "string"}, "description": "TARGET=NAME, for example [\"0=Lid\", \"Lid/1=White labels\"]."},
+                    "type": {"type": "array", "items": {"type": "string"}, "description": "OBJECT/PART=TYPE with TYPE normal, modifier, support_blocker, support_enforcer, or negative."},
+                    "set": {"type": "array", "items": {"type": "string"}, "description": "TARGET:KEY=VALUE with a slicer setting key, for example [\"Lid:ironing_type=top\", \"Bottom:enable_support=1\"]. An empty value removes the override."},
+                    "add": {"type": "array", "items": {"type": "string"}, "description": "OBJECT+=FILE[@SLOT][:TYPE]: the file's meshes become parts of the object at their own coordinates."},
+                    "remove": {"type": "array", "items": {"type": "string"}, "description": "TARGET: an object, or OBJECT/PART."},
+                    "format": format_property()
+                }),
+                &["input", "output"],
+            ),
+            run: |cwd, args: fdm::EditArgs| fdm::edit(cwd, &args),
         },
         tool! {
             name: "fdm_assign",
@@ -361,14 +425,31 @@ fn registry() -> Vec<Tool> {
                     "output": {"type": "string", "description": "The new .3mf."},
                     "object": {"type": "string", "description": "Object index or name. Defaults to every object."},
                     "slot": {"type": "integer", "description": "Filament slot, 1-based."},
-                    "z": {"type": "string", "description": "Height band FROM-TO in plate millimetres, for example 10-12. A triangle is painted when its centre is inside."},
+                    "z": {"type": "string", "description": "Height band FROM-TO in plate millimetres, for example 10-12. Triangles inside are painted whole; triangles crossing it are split along it."},
                     "box": {"type": "string", "description": "X0,Y0,Z0,X1,Y1,Z1 in plate millimetres."},
                     "facing": {"type": "string", "enum": ["up", "down", "side", "any"], "description": "Only triangles facing this way. Defaults to any."},
-                    "subdivide": {"type": "number", "description": "Split triangles longer than this many mm first, so the paint follows the band edge. Defaults to no split."}
+                    "subdivide": {"type": "number", "description": "How finely triangles crossing the region edge are split in the paint code, mm. Defaults to a quarter of the band or box (0.2 to 2 mm)."}
                 }),
                 &["input", "output", "slot"],
             ),
             run: |cwd, args: fdm::PaintArgs| fdm::paint(cwd, &args),
+        },
+        tool! {
+            name: "fdm_slice",
+            description: "Slice a project 3MF with the installed ElegooSlicer or OrcaSlicer, headless, into G-code with the printer's 144 x 144 thumbnail. Reports print time, layers, filament per slot in grams and metres, filament changes, and the slicer's warnings. Use it to check a project before sending it to the printer.",
+            read_only: false,
+            returns: Returns::Data(data::<fdm::SliceReport>),
+            input_schema: schema(
+                json!({
+                    "input": {"type": "string", "description": "A .3mf project with slicer settings."},
+                    "output": {"type": "string", "description": "The G-code file. Defaults to the project's name with .gcode."},
+                    "timeout": {"type": "integer", "description": "Seconds before the slicer is stopped. Defaults to 600."},
+                    "thumbnail": {"type": "boolean", "description": "Add the thumbnail the printer shows. Defaults to true."},
+                    "format": format_property()
+                }),
+                &["input"],
+            ),
+            run: |cwd, args: fdm::SliceArgs| fdm::slice(cwd, &args),
         },
         tool! {
             name: "fdm_thumbnail",
@@ -568,7 +649,12 @@ mod tests {
             Some("integer") => json!(1),
             Some("number") => json!(1.5),
             Some("array") => json!([sample(&property["items"])]),
-            Some("object") => json!({}),
+            Some("object") => match property["properties"].as_object() {
+                Some(props) => {
+                    Value::Object(props.iter().map(|(k, p)| (k.clone(), sample(p))).collect())
+                }
+                None => json!({}),
+            },
             other => panic!("no sample for type {other:?}"),
         }
     }

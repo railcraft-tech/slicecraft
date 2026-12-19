@@ -14,6 +14,7 @@ path = "src/main.rs"
 slicecraft-application = { path = "../application" }
 slicecraft-domain = { path = "../domain" }
 slicecraft-formats = { path = "../formats" }
+slicecraft-orca = { path = "../orca" }
 slicecraft-render = { path = "../render" }
 anyhow = "1"
 base64 = "0.22"

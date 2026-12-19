@@ -63,7 +63,14 @@ where
                     .map_err(|_| ())
                     .and_then(|rx| rx.recv().map_err(|_| ()));
                 let Ok((index, job)) = next else { return };
-                if done_tx.send((index, make(index, job))).is_err() {
+                // A panic must reach the writer as an error: it waits for this
+                // layer, and would wait for ever.
+                let made =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(index, job)))
+                        .unwrap_or_else(|_| {
+                            Err(anyhow!("layer {index}: the slicing worker crashed"))
+                        });
+                if done_tx.send((index, made)).is_err() {
                     return;
                 }
             });
@@ -114,6 +121,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(seen, (0..200).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_worker_panic_is_an_error_not_a_hang() {
+        let result = run(
+            50,
+            4,
+            |_| (),
+            |i, ()| {
+                if i == 5 {
+                    panic!("boom");
+                }
+                Ok((Vec::new(), LayerStats::default()))
+            },
+            |_, _, _| Ok(()),
+            &|_, _| {},
+        );
+        assert!(result.unwrap_err().to_string().contains("layer 5"));
     }
 
     #[test]

@@ -20,7 +20,7 @@ Dependencies point inward: `cli` → adapters → `application` → `domain`. Pu
 
 ## CLI and MCP arguments
 
-Each command's argument struct in `crates/cli/src/commands/` derives both clap `Args` and serde `Deserialize` with `deny_unknown_fields`. Its MCP schema is in `commands/mod.rs`; `every_tool_schema_matches_its_argument_struct` fails when a field and a schema property disagree, and every property needs a description. `format` options use `args::OutputFormat` (`human` or `json`). A command never changes its input file; it writes to a new `output`.
+Each command's argument struct in `crates/cli/src/commands/` derives both clap `Args` and serde `Deserialize` with `deny_unknown_fields`. Its MCP schema is in `commands/mod.rs`; `every_tool_schema_matches_its_argument_struct` fails when a field and a schema property disagree, and every property needs a description. `format` options use `args::OutputFormat` (`human` or `json`). A command never changes its input file; it writes to a new `output`, and calls `output::refuse_overwrite` (or `Target::guarded`) with every file it reads.
 
 ## Scripts
 

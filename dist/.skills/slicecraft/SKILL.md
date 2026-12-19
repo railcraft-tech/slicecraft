@@ -20,12 +20,14 @@ The 16K has a tilt vat: lift and retract are fixed at 0.05 and the second stage 
 
 ## Multi-colour FDM (Centauri Carbon 2, 4 CANVAS slots)
 
-1. `fdm_project` — `input: ["body.stl@1", "eyes.stl@2"]`, `filament: ["PLA:#FFFFFF", "PLA:#000000"]`. Objects are arranged on the 256 mm bed away from the purge area and the prime tower. With `template` (a project saved from ElegooSlicer for the CC2) the print and filament settings are copied; without it, open the file in the slicer with the CC2 and 4 filaments chosen.
-2. `fdm_info` — check slots and objects.
-3. `fdm_assign` — `assign: ["0=2", "Body/Logo=3"]`.
-4. `fdm_paint` — colour bands: `z: "10-12", slot: 3, subdivide: 0.5`; tops: `facing: "up"`.
-5. Slice in ElegooSlicer; slot N prints as tool T(N-1), and the printer maps tools to CANVAS trays when the print starts.
-6. G-code sliced headless has no thumbnail: `fdm_thumbnail` adds the 144 x 144 PNG the printer shows.
+1. `fdm_project`. One object per printed piece: `input: ["Lid=lid.stl@1 + inlay_white.stl@2 + inlay_red.stl@4", "Bottom=bottom.stl@1 + blocker.stl:support_blocker"]`. Meshes that share a frame (inlays, modifiers, blockers) must be parts of one object, never separate objects. A slicer-saved 3MF as input keeps its objects, parts, slots, and types.
+   - Settings: `template` (a project the user saved from the slicer, with their presets), or stock presets with `nozzle` (0.2/0.4/0.6/0.8) and `process`. With a template, `filament` only changes colours unless a preset is named (`PLA:#FFFFFF:Elegoo PLA Matte @ECC2`).
+   - Read the warnings: floating or overlapping objects mean parts were meant.
+2. `fdm_info` to check key settings, parts, and slots; `mesh_render` with `output: "inline"` shows the slot colours.
+3. `fdm_edit` for per-object settings (`set: ["Lid:ironing_type=top"]`), part types, renames, adding or removing parts; `fdm_assign` for slots; `fdm_paint` for colour bands (`z: "10-12", subdivide: 0.5`) or tops (`facing: "up"`).
+4. `fdm_settings` to put other settings on a finished project (another template, another nozzle, `set: ["enable_support=1"]`).
+5. `fdm_slice` slices with the installed ElegooSlicer/OrcaSlicer and reports time, grams per slot, and the slicer's warnings. Fix what it reports before the user prints.
+6. Slot N prints as tool T(N-1); the printer maps tools to CANVAS trays when the print starts.
 
 ## Scripts
 

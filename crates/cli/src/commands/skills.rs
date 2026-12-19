@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use serde::Deserialize;
 
-use super::output::{place, wrote, Outcome};
+use super::output::{place, written, Outcome};
 
 include!(concat!(env!("OUT_DIR"), "/skills_bundle.rs"));
 
@@ -31,8 +31,9 @@ pub fn install(cwd: &Path, args: &InstallArgs) -> Outcome {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            let replaced = path.exists();
             std::fs::write(&path, file.bytes)?;
-            notes.push_str(&wrote(&path));
+            notes.push_str(&written(&path, replaced));
         }
         Ok(Outcome::text(format!("{} skill file(s)\n", SKILLS.len())).after(&notes))
     })())

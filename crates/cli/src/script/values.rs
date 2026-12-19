@@ -9,7 +9,7 @@ pub mod artifact_api {
 
     use rhai::{Blob, INT};
 
-    use crate::commands::output::{write_file, wrote, MediaType, Target};
+    use crate::commands::output::{write_file, written, MediaType, Target, Written};
     use crate::script::helpers::session;
     use crate::script::{fail, file_name};
 
@@ -65,8 +65,11 @@ pub mod artifact_api {
     ) -> Result<String, Box<EvalAltResult>> {
         let s = session(&ctx);
         let path = s.path(path).map_err(fail)?;
-        write_file(artifact, &Target::Given(path.clone())).map_err(|e| fail(format!("{e:#}")))?;
-        s.note(&wrote(&path));
+        if let Written::Path(path, replaced) = write_file(artifact, &Target::Given(path.clone()))
+            .map_err(|e| fail(format!("{e:#}")))?
+        {
+            s.note(&written(&path, replaced));
+        }
         Ok(path.display().to_string())
     }
 

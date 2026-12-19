@@ -85,8 +85,10 @@ pub struct ResinMachine {
 pub struct FdmMachine {
     /// Bed size X, Y and build height, millimetres.
     pub volume: [f64; 3],
-    /// Millimetres.
+    /// The default nozzle, millimetres.
     pub nozzle_diameter: f64,
+    /// Every nozzle the slicer has stock presets for.
+    pub nozzles: &'static [Nozzle],
     /// Filament slots of the multi-material unit; 1 without one.
     pub filament_slots: u32,
     /// `printer_model` in the slicer, which checks compatibility with it.
@@ -99,6 +101,37 @@ pub struct FdmMachine {
     pub slicer_filament: &'static str,
     /// Thumbnails the firmware shows: PNG blocks in the G-code header.
     pub thumbnails: &'static [(u32, u32)],
+}
+
+/// A nozzle size and the slicer's stock presets for it.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct Nozzle {
+    /// Millimetres.
+    pub diameter: f64,
+    /// The stock printer preset.
+    pub printer_preset: &'static str,
+    /// The stock process preset a project starts from.
+    pub process_preset: &'static str,
+}
+
+impl FdmMachine {
+    /// The nozzle of `diameter` mm, or the default one.
+    pub fn nozzle(&self, diameter: Option<f64>) -> Result<&Nozzle, String> {
+        let wanted = diameter.unwrap_or(self.nozzle_diameter);
+        self.nozzles
+            .iter()
+            .find(|n| (n.diameter - wanted).abs() < 1e-6)
+            .ok_or_else(|| {
+                format!(
+                    "no {wanted} mm nozzle: use {}",
+                    self.nozzles
+                        .iter()
+                        .map(|n| n.diameter.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+    }
 }
 
 /// Every printer, the default of each kind first.
@@ -167,6 +200,28 @@ pub fn centauri_carbon_2() -> Printer {
         kind: PrinterKind::Fdm(FdmMachine {
             volume: [256.0, 256.0, 256.0],
             nozzle_diameter: 0.4,
+            nozzles: &[
+                Nozzle {
+                    diameter: 0.2,
+                    printer_preset: "Elegoo Centauri Carbon 2 0.2 nozzle",
+                    process_preset: "0.10mm Standard @Elegoo CC2 0.2 nozzle",
+                },
+                Nozzle {
+                    diameter: 0.4,
+                    printer_preset: "Elegoo Centauri Carbon 2 0.4 nozzle",
+                    process_preset: "0.20mm Standard @Elegoo CC2 0.4 nozzle",
+                },
+                Nozzle {
+                    diameter: 0.6,
+                    printer_preset: "Elegoo Centauri Carbon 2 0.6 nozzle",
+                    process_preset: "0.30mm Standard @Elegoo CC2 0.6 nozzle",
+                },
+                Nozzle {
+                    diameter: 0.8,
+                    printer_preset: "Elegoo Centauri Carbon 2 0.8 nozzle",
+                    process_preset: "0.40mm Standard @Elegoo CC2 0.8 nozzle",
+                },
+            ],
             filament_slots: 4,
             slicer_model: "Elegoo Centauri Carbon 2",
             slicer_printer: "Elegoo Centauri Carbon 2 0.4 nozzle",

@@ -19,7 +19,7 @@ use super::tools;
 
 pub const INSTRUCTIONS: &str = "slicecraft prepares 3D prints. Every tool needs cwd, an absolute working directory; relative paths and slicecraft.yaml are resolved from it.\n\
 Resin (Elegoo Saturn 4 Ultra 16K by default): mesh_info to check a model, resin_slice to make a .goo or .ctb, resin_info and resin_layer (output inline) to check the result, resin_edit to change exposure or convert format.\n\
-FDM multi-colour (Elegoo Centauri Carbon 2, 4 CANVAS slots): fdm_project builds an OrcaSlicer/ElegooSlicer 3MF with objects on filament slots, fdm_assign and fdm_paint change slots and paint colour bands, fdm_info reads a project.\n\
+FDM multi-colour (Elegoo Centauri Carbon 2, 4 CANVAS slots): fdm_project builds an OrcaSlicer/ElegooSlicer 3MF (NAME=a.stl@1 + b.stl@2 makes one object of co-registered parts; nozzle picks stock presets; template copies a user's settings), fdm_settings re-applies settings to a project, fdm_edit renames, retypes, adds and removes parts and sets per-object settings, fdm_assign and fdm_paint change slots and paint, fdm_info reads a project with its key settings and warnings, fdm_slice slices it with the installed slicer and reports time and filament per slot.\n\
 Pictures: mesh_render, resin_layer, and resin_preview with output inline return images you can look at; check a model before slicing.\n\
 Tools never change their input file: give a new output (fdm_thumbnail is the exception: it edits the G-code it is given). script_run chains tools in one call; script_reference lists every script function, its arguments, and the fields of its results.";
 

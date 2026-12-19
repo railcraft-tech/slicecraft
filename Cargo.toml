@@ -4,6 +4,7 @@ members = [
     "crates/domain",
     "crates/application",
     "crates/formats",
+    "crates/orca",
     "crates/render",
     "crates/cli",
 ]

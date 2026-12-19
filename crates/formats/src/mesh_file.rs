@@ -40,8 +40,19 @@ fn stem(path: &Path) -> String {
         .map_or_else(|| "Object".into(), |s| s.to_string_lossy().into_owned())
 }
 
-/// The whole 3MF package, or an STL as a one-object package.
+/// The whole 3MF package with the slicer's project metadata applied (names,
+/// slots, part types, settings), or an STL as a one-object package. Every
+/// 3MF read goes through here, so a support blocker is never taken for a
+/// printed part.
 pub fn read_package(path: &Path) -> Result<Package> {
+    if MeshFormat::of_path(path)? == MeshFormat::ThreeMf {
+        return Ok(crate::orca::read(path)?.package);
+    }
+    read_raw(path)
+}
+
+/// The file as stored, without the slicer's project metadata applied.
+pub(crate) fn read_raw(path: &Path) -> Result<Package> {
     let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     match MeshFormat::of_path(path)? {
         MeshFormat::Stl => {
@@ -60,14 +71,35 @@ pub fn read_package(path: &Path) -> Result<Package> {
     }
 }
 
+/// Write `package` to `path` by its extension. The file is written next to
+/// `path` and renamed into place, so a failed write leaves any earlier file
+/// as it was. STL gets the solid parts only.
 pub fn write_package(package: &Package, layout: Layout, path: &Path) -> Result<()> {
-    let file = File::create(path).with_context(|| format!("cannot write {}", path.display()))?;
-    match MeshFormat::of_path(path)? {
-        MeshFormat::Stl => stl::write(&package.scene.world_mesh(), file),
-        MeshFormat::ThreeMf => {
-            threemf::write(package, layout, BufWriter::with_capacity(1 << 20, file))
-        }
+    let format = MeshFormat::of_path(path)?;
+    let temp = temp_beside(path);
+    let result = (|| {
+        let file =
+            File::create(&temp).with_context(|| format!("cannot write {}", path.display()))?;
+        match format {
+            MeshFormat::Stl => stl::write(&package.scene.world_mesh(), file),
+            MeshFormat::ThreeMf => {
+                threemf::write(package, layout, BufWriter::with_capacity(1 << 20, file))
+            }
+        }?;
+        std::fs::rename(&temp, path).with_context(|| format!("cannot write {}", path.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
+    result
+}
+
+/// A temporary name in the same directory, so the rename stays on one disk.
+pub fn temp_beside(path: &Path) -> std::path::PathBuf {
+    let name = path
+        .file_name()
+        .map_or_else(|| "out".into(), |n| n.to_string_lossy().into_owned());
+    path.with_file_name(format!(".{name}.slicecraft-{}.tmp", std::process::id()))
 }
 
 /// STL and 3MF on disk.

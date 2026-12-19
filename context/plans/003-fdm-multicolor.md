@@ -48,6 +48,8 @@ Shelf packing from the front-left with 5 mm spacing, biggest depth first, inside
 
 ## Follow-ups
 
+Plan 007 (2026-12-19) did `fdm slice`, flattened stock profiles with nozzle choice, part groups, part editing, and settings re-application; the first two items below are done there.
+
 - `fdm slice`: run ElegooSlicer/OrcaSlicer headless (`--slice 0 --outputdir … --export-3mf`), read `result.json`, add the thumbnail, report time and filament per slot from the G-code footer. Locate the binary from `SLICECRAFT_SLICER`, `PATH`, or the AppImage; run it under `xvfb-run` when there is no display.
 - Flattened profiles from the slicer's `resources/profiles/Elegoo` (resolve `inherits`) so a project can carry CC2 settings without a template.
 - Paint by image projection (a logo onto a face) and by connected surface (flood fill to a crease angle).

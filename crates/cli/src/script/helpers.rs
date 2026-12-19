@@ -19,7 +19,7 @@ pub fn session(ctx: &NativeCallContext) -> Rc<Session> {
 #[export_module]
 pub mod run_api {
     use super::session;
-    use crate::commands::output::wrote;
+    use crate::commands::output::written;
     use crate::script::fail;
     use rhai::{Array, Blob};
 
@@ -67,8 +67,9 @@ pub mod run_api {
             std::fs::create_dir_all(parent).map_err(fail)?;
         }
         s.charge(text.len()).map_err(fail)?;
+        let replaced = path.exists();
         std::fs::write(&path, text).map_err(|err| fail(format!("{}: {err}", path.display())))?;
-        s.note(&wrote(&path));
+        s.note(&written(&path, replaced));
         Ok(path.display().to_string())
     }
 

@@ -13,7 +13,7 @@ use slicecraft_formats::mesh_file::MeshFileStore;
 use slicecraft_render::{preview_png, SoftwareRenderer, View};
 
 use super::args::OutputFormat;
-use super::output::{place, wrote, MediaType, Outcome, Target};
+use super::output::{place, written, MediaType, Outcome, Target};
 
 #[derive(Debug, Clone, Args, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,32 +129,45 @@ pub fn info(cwd: &Path, args: &InfoArgs) -> Outcome {
 
 pub fn transform(cwd: &Path, args: &TransformArgs) -> Outcome {
     Outcome::from_result((|| {
+        use slicecraft_formats::mesh_file::{self, MeshFormat};
         let input = place(cwd, &args.input);
         let output = place(cwd, &args.output);
-        if input == output {
-            bail!("write to a new file; transforms never change the input");
-        }
+        super::output::refuse_overwrite(&output, &[&input])?;
+        let out_format = MeshFormat::of_path(&output)?;
         let steps = args
             .step
             .iter()
             .map(|s| parse_step(s))
             .collect::<Result<Vec<_>>>()?;
-        let mut package = slicecraft_formats::mesh_file::read_package(&input)?;
-        mesh::transform(&mut package.scene, &steps);
-        // Thumbnails show the old placement; the slicer renders new ones.
-        package
-            .attachments
-            .retain(|(name, _)| !name.ends_with(".png"));
-        slicecraft_formats::mesh_file::write_package(
-            &package,
-            slicecraft_formats::threemf::Layout::Split,
-            &output,
-        )?;
-        let report = mesh::report(&package.scene);
-        Ok(
-            Outcome::data(serde_json::to_value(&report)?, mesh::report_text(&report))
-                .after(&wrote(&output)),
-        )
+        // A 3MF is read as a project, so names, slots, part types, and the
+        // slicer's settings come through, and is written back as one.
+        let mut project = if MeshFormat::of_path(&input)? == MeshFormat::ThreeMf {
+            slicecraft_formats::orca::read(&input)?
+        } else {
+            slicecraft_formats::orca::Project {
+                package: mesh_file::read_package(&input)?,
+                ..Default::default()
+            }
+        };
+        mesh::transform(&mut project.package.scene, &steps);
+        let note = match out_format {
+            MeshFormat::ThreeMf => super::fdm::write_project(&project, &output)?,
+            MeshFormat::Stl => {
+                let replaced = output.exists();
+                mesh_file::write_package(
+                    &project.package,
+                    slicecraft_formats::threemf::Layout::Single,
+                    &output,
+                )?;
+                written(&output, replaced)
+            }
+        };
+        let report = mesh::report(&project.package.scene);
+        let mut text = mesh::report_text(&report);
+        for w in &project.warnings {
+            text.push_str(&format!("warning: {w}\n"));
+        }
+        Ok(Outcome::data(serde_json::to_value(&report)?, text).after(&note))
     })())
 }
 
@@ -176,13 +189,24 @@ pub fn render(cwd: &Path, args: &RenderArgs) -> Outcome {
         let view = View::parse(view_name)
             .with_context(|| format!("view '{view_name}': use iso, top, front, or right"))?;
         let size = args.size.unwrap_or(512).clamp(16, 4096);
-        let scene = MeshFileStore.read(&input)?;
-        let picture = SoftwareRenderer {
+        let renderer = SoftwareRenderer {
             view,
             background: [255, 255, 255],
             ..SoftwareRenderer::default()
-        }
-        .render(&scene.world_mesh(), size, size);
+        };
+        // A project is drawn in its filament colours: paint, parts, objects.
+        let picture = if slicecraft_formats::mesh_file::MeshFormat::of_path(&input)?
+            == slicecraft_formats::mesh_file::MeshFormat::ThreeMf
+        {
+            let project = slicecraft_formats::orca::read(&input)?;
+            let (mesh, colors) = slicecraft_application::fdm::colored_mesh(
+                &project.package.scene,
+                &project.filaments,
+            );
+            slicecraft_render::render_colored(&mesh, &colors, size, size, &renderer)
+        } else {
+            renderer.render(&MeshFileStore.read(&input)?.world_mesh(), size, size)
+        };
         let bytes = preview_png(&picture)?;
         let stem = input
             .file_stem()
@@ -192,7 +216,7 @@ pub fn render(cwd: &Path, args: &RenderArgs) -> Outcome {
             name.clone(),
             MediaType::Png,
             bytes,
-            Target::of(cwd, args.output.as_deref(), &name),
+            Target::guarded(cwd, args.output.as_deref(), &name, &[&input])?,
         ))
     })())
 }

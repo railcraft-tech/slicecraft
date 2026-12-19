@@ -26,14 +26,21 @@ impl PrintPlan {
     /// Layers for a model `height` millimetres tall.
     pub fn new(settings: &ResinSettings, height: f64) -> Self {
         let h = settings.layer_height;
-        let count = (height / h - 1e-6).ceil().max(0.0) as u32;
+        // A layer exists when its cut, at its middle, is inside the model:
+        // a top in the lower half of a layer would leave that layer empty.
+        let count = if height > 0.0 {
+            (height / h - 0.5 - 1e-9).ceil().max(1.0) as u32
+        } else {
+            0
+        };
         let layers = (0..count)
             .map(|i| {
                 let z = f64::from(i + 1) * h;
                 LayerPlan {
                     index: i,
                     z: round_um(z),
-                    cut_z: z - h / 2.0,
+                    // Never above the model's top, so a thin model still prints.
+                    cut_z: (z - h / 2.0).min(height - 1e-4),
                     exposure: exposure(settings, i),
                     bottom: i < settings.bottom_layers,
                 }
@@ -120,6 +127,20 @@ mod tests {
         assert!((p.layers[0].cut_z - 0.025).abs() < 1e-12);
         assert_eq!(p.layers[19].z, 1.0);
         assert!(p.layers[4].bottom && !p.layers[5].bottom);
+    }
+
+    #[test]
+    fn the_last_layer_is_cut_inside_the_model() {
+        let s = ResinSettings::default();
+        // 1.02 mm: a 21st layer would be cut at 1.025, above the top.
+        assert_eq!(PrintPlan::new(&s, 1.02).len(), 20);
+        assert_eq!(PrintPlan::new(&s, 1.03).len(), 21);
+        assert_eq!(PrintPlan::new(&s, 0.01).len(), 1);
+        assert_eq!(PrintPlan::new(&s, 0.0).len(), 0);
+        for h in [0.01, 0.3, 1.0, 1.02, 1.03, 7.77] {
+            let p = PrintPlan::new(&s, h);
+            assert!(p.layers.last().unwrap().cut_z < h, "{h}");
+        }
     }
 
     #[test]

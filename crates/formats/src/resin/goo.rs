@@ -23,6 +23,21 @@ const SMALL: (u32, u32) = (116, 116);
 const LARGE: (u32, u32) = (290, 290);
 const DELIMITER: [u8; 2] = [0x0D, 0x0A];
 
+/// Whether timing comes from wait times (GOO `DelayMode` 1) rather than a
+/// light-off delay: any wait, bottom or normal, set.
+fn uses_waits(s: &ResinSettings) -> bool {
+    [
+        s.wait_before_cure,
+        s.wait_after_cure,
+        s.wait_after_lift,
+        s.bottom_wait_before_cure,
+        s.bottom_wait_after_cure,
+        s.bottom_wait_after_lift,
+    ]
+    .iter()
+    .any(|w| *w > 0.0)
+}
+
 pub struct GooWriter {
     out: BufWriter<File>,
 }
@@ -43,7 +58,7 @@ fn header(job: &SliceJob, summary: &SliceSummary) -> Vec<u8> {
     let [w, d] = p.size_mm();
     let n = Motion::normal(s);
     let b = Motion::bottom(s);
-    let waits = s.wait_before_cure + s.wait_after_cure + s.wait_after_lift > 0.0;
+    let waits = uses_waits(s);
     let mut o = Out::with_capacity(Order::Big, HEADER_SIZE);
     o.bytes(VERSION.as_bytes())
         .bytes(&MAGIC)
@@ -136,7 +151,7 @@ impl SliceWriter for GooWriter {
             Motion::normal(s)
         };
         let pick = |bottom: f64, normal: f64| if layer.bottom { bottom } else { normal };
-        let waits = s.wait_before_cure + s.wait_after_cure + s.wait_after_lift > 0.0;
+        let waits = uses_waits(s);
         let mut o = Out::with_capacity(Order::Big, LAYER_DEF_SIZE);
         o.u16(0)
             .f32(job.plate.height_mm)
@@ -268,6 +283,12 @@ pub fn open(path: &Path) -> Result<GooReader> {
     let _grey = h.u8()?;
     s.transition_layers = u32::from(h.u16()?);
 
+    // Every layer takes at least its 70-byte definition: a count the file
+    // cannot hold is damage, not a reason to allocate.
+    let len = file.get_ref().metadata()?.len();
+    if u64::from(count) * LAYER_DEF_SIZE as u64 > len {
+        bail!("the header says {count} layers; a {len}-byte file cannot hold them");
+    }
     let mut layers = Vec::with_capacity(count as usize);
     let mut offsets = Vec::with_capacity(count as usize);
     file.seek(SeekFrom::Start(first_layer))?;
@@ -327,13 +348,7 @@ impl SliceReader for GooReader {
     }
 
     fn decode_layer(&mut self, index: u32, sink: &mut dyn RunSink) -> Result<()> {
-        let &(at, size) = self
-            .offsets
-            .get(index as usize)
-            .with_context(|| format!("there is no layer {index}"))?;
-        self.file.seek(SeekFrom::Start(at))?;
-        let mut data = vec![0u8; size as usize];
-        self.file.read_exact(&mut data)?;
+        let data = self.read_layer(index)?;
         goo_rle::decode(
             &data,
             self.info.plate.width_px,
@@ -341,6 +356,21 @@ impl SliceReader for GooReader {
             sink,
         )
         .with_context(|| format!("layer {index}"))
+    }
+
+    fn read_layer(&mut self, index: u32) -> Result<Vec<u8>> {
+        let &(at, size) = self
+            .offsets
+            .get(index as usize)
+            .with_context(|| format!("there is no layer {index}"))?;
+        self.file.seek(SeekFrom::Start(at))?;
+        let len = self.file.get_ref().metadata()?.len();
+        if at + u64::from(size) > len {
+            bail!("layer {index} runs past the end of the file: it is damaged");
+        }
+        let mut data = vec![0u8; size as usize];
+        self.file.read_exact(&mut data)?;
+        Ok(data)
     }
 
     fn previews(&mut self) -> Result<Vec<Preview>> {

@@ -102,7 +102,9 @@ pub fn report_text(r: &SceneReport) -> String {
         s.area / 100.0
     );
     let t = &s.topology;
-    if t.is_watertight() && t.degenerate_triangles == 0 {
+    if s.triangles == 0 {
+        out.push_str("empty: no triangles\n");
+    } else if t.is_watertight() && t.degenerate_triangles == 0 {
         out.push_str(&format!("closed, {} shell(s)\n", t.shells));
     } else {
         out.push_str(&format!(

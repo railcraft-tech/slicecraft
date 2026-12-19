@@ -5,7 +5,9 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use slicecraft_domain::printer::ResinFormat;
-use slicecraft_domain::resin::{plan, LayerPlan, PrintPlan, ResinSettings, SliceJob, SliceSummary};
+use slicecraft_domain::resin::{
+    plan, LayerPlan, LayerStats, PrintPlan, ResinSettings, SliceJob, SliceSummary,
+};
 
 use crate::ports::ResinFiles;
 
@@ -19,9 +21,15 @@ pub struct RewriteRequest<'a> {
     pub keep_layer_exposure: bool,
     /// The target printer's tilt cycle, seconds, when it has a tilt vat.
     pub tilt_vat: Option<f64>,
+    /// Worker threads.
+    pub threads: usize,
 }
 
-pub fn rewrite(request: &RewriteRequest<'_>, files: &dyn ResinFiles) -> Result<SliceSummary> {
+pub fn rewrite(
+    request: &RewriteRequest<'_>,
+    files: &dyn ResinFiles,
+    progress: super::pipeline::Progress<'_>,
+) -> Result<SliceSummary> {
     if request.input == request.output {
         bail!("write to a new file; the input is read while the output is written");
     }
@@ -73,27 +81,47 @@ pub fn rewrite(request: &RewriteRequest<'_>, files: &dyn ResinFiles) -> Result<S
         height_mm: job.plan.layers.last().map_or(0.0, |l| l.z),
         ..SliceSummary::default()
     };
-    for layer in &job.plan.layers {
-        let mut failure = None;
-        let mut lit = 0.0;
-        let data = encoder.encode(layer.index, w, h, &mut |sink| {
-            let mut counting = Counting { sink, lit: 0.0 };
-            if let Err(err) = reader.decode_layer(layer.index, &mut counting) {
-                failure = Some(err);
+    // The producer reads each layer's bytes in order; workers decode and
+    // encode them; this thread writes them in order.
+    let source = info.format;
+    let layers = job.plan.layers.clone();
+    super::pipeline::run(
+        layers.len() as u32,
+        request.threads,
+        |i| reader.read_layer(i),
+        |i, raw| {
+            let raw = raw.with_context(|| format!("layer {i}"))?;
+            let mut failure = None;
+            let mut lit = 0.0;
+            let data = encoder.encode(i, w, h, &mut |sink| {
+                let mut counting = Counting { sink, lit: 0.0 };
+                if let Err(err) = files.decode(source, &raw, w, h, &mut counting) {
+                    failure = Some(err);
+                }
+                lit = counting.lit;
+            });
+            if let Some(err) = failure {
+                return Err(err.context(format!("layer {i}")));
             }
-            lit = counting.lit;
-        });
-        if let Some(err) = failure {
-            return Err(err.context(format!("layer {}", layer.index)));
-        }
-        let area = lit * pixel_area;
-        summary.volume_mm3 += area * job.settings.layer_height;
-        summary.max_area_mm2 = summary.max_area_mm2.max(area);
-        if lit == 0.0 {
-            summary.empty_layers.push(layer.index);
-        }
-        writer.layer(&job, layer, &data)?;
-    }
+            Ok((
+                data,
+                LayerStats {
+                    lit,
+                    ..LayerStats::default()
+                },
+            ))
+        },
+        |i, data, stats| {
+            let area = stats.lit * pixel_area;
+            summary.volume_mm3 += area * job.settings.layer_height;
+            summary.max_area_mm2 = summary.max_area_mm2.max(area);
+            if stats.lit == 0.0 {
+                summary.empty_layers.push(i);
+            }
+            writer.layer(&job, &layers[i as usize], &data)
+        },
+        progress,
+    )?;
     summary.print_seconds = job.plan.duration(&job.settings, request.tilt_vat);
     summary.finish_material(&job.settings);
     writer.finish(&job, &summary)?;

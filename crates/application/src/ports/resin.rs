@@ -62,8 +62,13 @@ pub struct SliceInfo {
     pub layers: Vec<LayerRecord>,
 }
 
-pub trait SliceReader {
+/// A slice file being read. `Send`, so a pipeline's producer thread can
+/// read its layers.
+pub trait SliceReader: Send {
     fn info(&self) -> &SliceInfo;
+    /// Layer `index` in its codec's plain form: decrypted and un-XORed,
+    /// ready for [`ResinFiles::decode`] on any thread.
+    fn read_layer(&mut self, index: u32) -> Result<Vec<u8>>;
     /// Decode layer `index` into `sink`, row by row.
     fn decode_layer(&mut self, index: u32, sink: &mut dyn RunSink) -> Result<()>;
     /// Large first, then small.
@@ -75,4 +80,13 @@ pub trait ResinFiles: Sync {
     fn open(&self, path: &Path) -> Result<Box<dyn SliceReader>>;
     fn create(&self, path: &Path, format: ResinFormat) -> Result<Box<dyn SliceWriter>>;
     fn encoder(&self, format: ResinFormat) -> Box<dyn LayerEncoder>;
+    /// Decode one layer that [`SliceReader::read_layer`] gave, into `sink`.
+    fn decode(
+        &self,
+        format: ResinFormat,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        sink: &mut dyn RunSink,
+    ) -> Result<()>;
 }

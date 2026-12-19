@@ -6,7 +6,7 @@ slicecraft is a single fast Rust binary:
 
 - **Resin slicing** in Rust for the **Elegoo Saturn 4 Ultra 16K**: STL/3MF to `.goo` or encrypted `.ctb`, with anti-aliasing, multi-threaded and streamed layer by layer. A 1-million-triangle, 1600-layer model slices at 16K in about 1.2 s with about 60 MB of memory on 8 cores.
 - **Resin slice files**: read GOO and CTB (plain v2–v5 and encrypted), show settings, export any layer or the preview as PNG, change exposure and waits, convert GOO ↔ CTB.
-- **Multi-colour FDM projects** for the **Elegoo Centauri Carbon 2** with the 4-slot CANVAS: build OrcaSlicer/ElegooSlicer project 3MFs with objects on filament slots, assign parts, paint colour bands and faces, and add the 144 x 144 thumbnail the printer shows to headless-sliced G-code.
+- **Multi-colour FDM projects** for the **Elegoo Centauri Carbon 2** with the 4-slot CANVAS: build OrcaSlicer/ElegooSlicer project 3MFs from multi-part objects (inlays, modifiers, support blockers) on filament slots, with settings from the user's saved project or the slicer's stock presets for any nozzle; edit parts and per-object settings, paint colour bands, check the plate, and slice headless with the installed slicer for time and filament per slot.
 - **Models**: size, volume, and closed-mesh checks, transforms, STL ↔ 3MF, shaded renders.
 - **Agents see pictures**: renders, layers, and previews come back over MCP as images.
 
@@ -24,10 +24,13 @@ slicecraft resin info model.goo --layers
 slicecraft resin layer model.goo -1 -o top.png --crop auto
 slicecraft resin edit model.goo -o model.ctb --set exposure=2.1
 slicecraft resin settings
-slicecraft fdm project body.stl@1 eyes.stl@2 -o plate.3mf --filament PLA:white PLA:black PLA:red PLA:blue
-slicecraft fdm paint plate.3mf -o banded.3mf --object body --slot 3 --z 10-12 --subdivide 0.5
-slicecraft fdm assign banded.3mf -o final.3mf "body/logo=4"
-slicecraft fdm thumbnail plate_1.gcode --model final.3mf
+slicecraft fdm project "Lid=lid.stl@1 + inlay.stl@2" "Bottom=bottom.stl@1 + blocker.stl:support_blocker" --nozzle 0.4 -o plate.3mf
+slicecraft fdm project saved-in-slicer.3mf --template my-settings.3mf --filament PLA:black PLA:white -o plate.3mf
+slicecraft fdm info plate.3mf --diff my-settings.3mf
+slicecraft fdm edit plate.3mf -o edited.3mf --set "Lid:ironing_type=top" --type "Bottom/1=modifier"
+slicecraft fdm settings edited.3mf -o fine.3mf --nozzle 0.2
+slicecraft fdm paint fine.3mf -o banded.3mf --object Lid --slot 3 --z 10-12 --subdivide 0.5
+slicecraft fdm slice banded.3mf -o banded.gcode
 slicecraft script run --code 'resin_slice(#{ input: "a.stl" })'
 slicecraft mcp
 ```

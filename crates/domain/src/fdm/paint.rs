@@ -174,65 +174,79 @@ pub fn leaf_code(state: u32) -> Option<String> {
     PaintTree::Leaf(state).encode()
 }
 
-/// Paint a triangle: `inside` says whether a point is in the painted
-/// region. Triangles crossing the region's edge are split at midpoints
-/// until their sides are below `max_edge` or `max_depth` is reached; each
-/// leaf takes `state` when its centre is inside, else `outside`.
+/// How much of a triangle a region covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coverage {
+    Inside,
+    Outside,
+    /// Some of it, or cannot tell without splitting.
+    Partial,
+}
+
+/// Paint a triangle. `classify` says how much of a (sub)triangle the
+/// painted region covers. A partly covered triangle is split at its
+/// midpoints until its sides are below `max_edge` or `max_depth` is
+/// reached; a leaf that is still partly covered takes `state` when its
+/// centre is inside, else `outside`.
 pub fn paint_triangle(
     corners: [Vec3; 3],
     state: u32,
     outside: u32,
-    inside: &dyn Fn(Vec3) -> bool,
+    classify: &dyn Fn(&[Vec3; 3]) -> Coverage,
     max_edge: f64,
     max_depth: u32,
 ) -> PaintTree {
-    let centre = |p: &[Vec3; 3]| -> Vec3 {
-        [
-            (p[0][0] + p[1][0] + p[2][0]) / 3.0,
-            (p[0][1] + p[1][1] + p[2][1]) / 3.0,
-            (p[0][2] + p[1][2] + p[2][2]) / 3.0,
-        ]
-    };
-    let mid = |a: Vec3, b: Vec3| -> Vec3 {
+    fn mid(a: Vec3, b: Vec3) -> Vec3 {
         [
             (a[0] + b[0]) / 2.0,
             (a[1] + b[1]) / 2.0,
             (a[2] + b[2]) / 2.0,
         ]
-    };
-    let longest = |p: &[Vec3; 3]| -> f64 {
+    }
+    fn longest(p: &[Vec3; 3]) -> f64 {
         (0..3)
             .map(|i| crate::geometry::length(crate::geometry::sub(p[i], p[(i + 1) % 3])))
             .fold(0.0, f64::max)
-    };
-    fn walk(
-        p: [Vec3; 3],
-        depth: u32,
-        ctx: &(u32, u32, &dyn Fn(Vec3) -> bool, f64, u32),
-        centre: &dyn Fn(&[Vec3; 3]) -> Vec3,
-        mid: &dyn Fn(Vec3, Vec3) -> Vec3,
-        longest: &dyn Fn(&[Vec3; 3]) -> f64,
-    ) -> PaintTree {
-        let (state, outside, inside, max_edge, max_depth) = *ctx;
-        let flags = [inside(p[0]), inside(p[1]), inside(p[2]), inside(centre(&p))];
-        let uniform = flags.iter().all(|f| *f == flags[0]);
-        if (uniform && longest(&p) <= max_edge * 4.0)
-            || depth >= max_depth
-            || longest(&p) <= max_edge
-        {
-            return PaintTree::Leaf(if flags[3] { state } else { outside });
+    }
+    struct Ctx<'a> {
+        state: u32,
+        outside: u32,
+        classify: &'a dyn Fn(&[Vec3; 3]) -> Coverage,
+        max_edge: f64,
+        max_depth: u32,
+    }
+    fn walk(p: [Vec3; 3], depth: u32, ctx: &Ctx<'_>) -> PaintTree {
+        match (ctx.classify)(&p) {
+            Coverage::Inside => return PaintTree::Leaf(ctx.state),
+            Coverage::Outside => return PaintTree::Leaf(ctx.outside),
+            Coverage::Partial => {}
+        }
+        if depth >= ctx.max_depth || longest(&p) <= ctx.max_edge {
+            let c = [
+                (p[0][0] + p[1][0] + p[2][0]) / 3.0,
+                (p[0][1] + p[1][1] + p[2][1]) / 3.0,
+                (p[0][2] + p[1][2] + p[2][2]) / 3.0,
+            ];
+            let inside = (ctx.classify)(&[c, c, c]) == Coverage::Inside;
+            return PaintTree::Leaf(if inside { ctx.state } else { ctx.outside });
         }
         let (a, b, c) = (mid(p[0], p[1]), mid(p[1], p[2]), mid(p[2], p[0]));
         let kids = [
-            walk([p[0], a, c], depth + 1, ctx, centre, mid, longest),
-            walk([a, p[1], b], depth + 1, ctx, centre, mid, longest),
-            walk([b, p[2], c], depth + 1, ctx, centre, mid, longest),
-            walk([a, b, c], depth + 1, ctx, centre, mid, longest),
+            walk([p[0], a, c], depth + 1, ctx),
+            walk([a, p[1], b], depth + 1, ctx),
+            walk([b, p[2], c], depth + 1, ctx),
+            walk([a, b, c], depth + 1, ctx),
         ];
         PaintTree::Split4(Box::new(kids)).simplify()
     }
-    let ctx = (state, outside, inside, max_edge.max(1e-3), max_depth);
-    walk(corners, 0, &ctx, &centre, &mid, &longest)
+    let ctx = Ctx {
+        state,
+        outside,
+        classify,
+        max_edge: max_edge.max(1e-3),
+        max_depth,
+    };
+    walk(corners, 0, &ctx)
 }
 
 #[cfg(test)]
@@ -285,7 +299,21 @@ mod tests {
 
     #[test]
     fn a_band_splits_only_the_triangles_it_crosses() {
-        let band = |p: Vec3| (1.0..2.0).contains(&p[2]);
+        // A z band as a region: inside when every corner is, outside when the
+        // triangle's z range misses it.
+        let band = |p: &[Vec3; 3]| {
+            let (lo, hi) = (
+                p.iter().map(|v| v[2]).fold(f64::MAX, f64::min),
+                p.iter().map(|v| v[2]).fold(f64::MIN, f64::max),
+            );
+            if lo >= 1.0 && hi < 2.0 {
+                Coverage::Inside
+            } else if hi < 1.0 || lo >= 2.0 {
+                Coverage::Outside
+            } else {
+                Coverage::Partial
+            }
+        };
         let inside = paint_triangle(
             [[0.0, 0.0, 1.2], [1.0, 0.0, 1.4], [0.0, 1.0, 1.8]],
             3,
@@ -308,5 +336,17 @@ mod tests {
         crossing.states(&mut states);
         states.sort();
         assert_eq!(states, vec![0, 3]);
+        // A band narrower than the triangle, with no corner in it, still paints.
+        let wide = paint_triangle(
+            [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [0.0, 0.0, 20.0]],
+            2,
+            0,
+            &band,
+            0.25,
+            7,
+        );
+        let mut states = Vec::new();
+        wide.states(&mut states);
+        assert!(states.contains(&2), "{wide:?}");
     }
 }

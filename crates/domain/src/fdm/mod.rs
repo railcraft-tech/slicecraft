@@ -2,6 +2,7 @@
 //! assignment of objects and parts to slots.
 
 mod color;
+pub mod gcode;
 pub mod paint;
 
 pub use color::Color;

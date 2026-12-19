@@ -20,7 +20,7 @@ use slicecraft_render::{preview_png, LayerPng, LayerPngOptions, SoftwareRenderer
 
 use super::args::{parse_pairs, threads, OutputFormat};
 use super::load_config;
-use super::output::{place, wrote, MediaType, Outcome, Target, INLINE};
+use super::output::{place, refuse_overwrite, written, MediaType, Outcome, Target, INLINE};
 
 /// Live progress on stderr, set by the CLI when stderr is a terminal.
 pub static PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -259,6 +259,19 @@ pub fn slice(cwd: &Path, args: &SliceArgs) -> Outcome {
             Some(path) => place(cwd, path),
             None => input.with_extension(format.extension()),
         };
+        refuse_overwrite(&output, &[&input])?;
+        if let Some(ext) = output.extension().and_then(|e| e.to_str()) {
+            if let Some(named) = ResinFormat::of_extension(ext) {
+                if named != format {
+                    bail!(
+                        "the output {} says .{} but file_format is {}: make them agree",
+                        output.display(),
+                        named.extension(),
+                        format.extension()
+                    );
+                }
+            }
+        }
         let settings = settings(&machine, &config, &args.set)?;
         let scene = MeshFileStore.read(&input)?;
         let mut mesh = scene.world_mesh();
@@ -269,6 +282,7 @@ pub fn slice(cwd: &Path, args: &SliceArgs) -> Outcome {
             mesh.center_xy(0.0, 0.0);
             mesh.drop_to_bed();
         }
+        let replaced = output.exists();
         let started = Instant::now();
         let request = SliceRequest {
             mesh: &mesh,
@@ -302,7 +316,7 @@ pub fn slice(cwd: &Path, args: &SliceArgs) -> Outcome {
                 elapsed
             )
         })?;
-        Ok(outcome.after(&wrote(&output)))
+        Ok(outcome.after(&written(&output, replaced)))
     })())
 }
 
@@ -463,7 +477,7 @@ pub fn layer(cwd: &Path, args: &LayerArgs) -> Outcome {
             name.clone(),
             MediaType::Png,
             bytes,
-            Target::of(cwd, args.output.as_deref(), &name),
+            Target::guarded(cwd, args.output.as_deref(), &name, &[&input])?,
         )
         .after(&note))
     })())
@@ -512,7 +526,7 @@ pub fn preview(cwd: &Path, args: &PreviewArgs) -> Outcome {
             name.clone(),
             MediaType::Png,
             preview_png(p)?,
-            Target::of(cwd, args.output.as_deref(), &name),
+            Target::guarded(cwd, args.output.as_deref(), &name, &[&input])?,
         ))
     })())
 }
@@ -521,6 +535,7 @@ pub fn edit(cwd: &Path, args: &EditArgs) -> Outcome {
     Outcome::from_result((|| {
         let input = place(cwd, &args.input);
         let output = place(cwd, &args.output);
+        refuse_overwrite(&output, &[&input])?;
         let format = match &args.file_format {
             Some(f) => parse_format(f)?,
             None => parse_format(
@@ -545,6 +560,7 @@ pub fn edit(cwd: &Path, args: &EditArgs) -> Outcome {
                 .then_some(printer::TILT_CYCLE_SECONDS),
         };
         let changes = parse_pairs(&args.set)?;
+        let replaced = output.exists();
         let started = Instant::now();
         let summary = usecase::rewrite(
             &RewriteRequest {
@@ -554,14 +570,16 @@ pub fn edit(cwd: &Path, args: &EditArgs) -> Outcome {
                 changes: &changes,
                 keep_layer_exposure: args.keep_layer_exposure,
                 tilt_vat,
+                threads: threads(None),
             },
             &ResinFileStore,
+            &progress("rewriting layer"),
         )?;
         let elapsed = started.elapsed().as_secs_f64();
         let outcome = Outcome::report(&summary, args.format.is_json(), || {
             format!("{}rewritten in {:.2} s\n", summary_text(&summary), elapsed)
         })?;
-        Ok(outcome.after(&wrote(&output)))
+        Ok(outcome.after(&written(&output, replaced)))
     })())
 }
 
