@@ -1,0 +1,205 @@
+use std::path::Path;
+
+use crate::commands::output::{Frontend, Outcome, Product};
+
+use super::api::{script_tools, EXPOSED, INDEX};
+use super::{run, Limits, Request};
+
+fn eval(dir: &Path, source: &str) -> Outcome {
+    run(
+        dir,
+        Request {
+            source: source.into(),
+            imports: dir.to_path_buf(),
+            args: serde_json::Map::new(),
+            limits: Limits::default(),
+            output_dir: None,
+            frontend: Frontend::Mcp,
+        },
+    )
+}
+
+fn printed(outcome: &Outcome) -> String {
+    match &outcome.product {
+        Product::Many(items) => items
+            .iter()
+            .map(|p| match p {
+                Product::Text(t) | Product::Data { text: t, .. } => t.clone(),
+                _ => String::new(),
+            })
+            .collect(),
+        _ => String::new(),
+    }
+}
+
+#[test]
+fn tools_are_functions_and_return_data() {
+    let dir = std::env::temp_dir();
+    let out = eval(
+        &dir,
+        r#"let p = printers_show(#{ id: "saturn4-ultra-16k" }); print(p.kind.plate.width_px);"#,
+    );
+    assert_eq!(out.code, 0, "{}", out.notes);
+    assert_eq!(printed(&out).trim(), "15120");
+    let list = eval(&dir, "printers_list().len()");
+    assert_eq!(list.code, 0, "{}", list.notes);
+    assert_eq!(printed(&list).trim(), "2");
+}
+
+#[test]
+fn a_failed_tool_throws_a_catchable_tool_error() {
+    let dir = std::env::temp_dir();
+    let out = eval(
+        &dir,
+        r#"try { printers_show(#{ id: "nope" }); } catch (e) { print(e.tool + " " + e.code); }"#,
+    );
+    assert_eq!(out.code, 0, "{}", out.notes);
+    assert_eq!(printed(&out).trim(), "printers_show 1");
+    let uncaught = eval(&dir, r#"printers_show(#{ id: "nope" })"#);
+    assert_eq!(uncaught.code, 1);
+    assert!(
+        uncaught.notes.contains("unknown printer"),
+        "{}",
+        uncaught.notes
+    );
+}
+
+#[test]
+fn scripts_stay_inside_the_directory_and_cannot_eval() {
+    let dir = std::env::temp_dir();
+    assert_eq!(eval(&dir, r#"read_text("../etc/passwd")"#).code, 1);
+    assert_eq!(eval(&dir, r#"read_text("/etc/passwd")"#).code, 1);
+    assert_eq!(eval(&dir, r#"eval("1")"#).code, 2);
+    assert_eq!(eval(&dir, "script_run()").code, 1);
+}
+
+#[test]
+fn every_entry_and_tool_is_documented() {
+    for entry in EXPOSED {
+        assert!(
+            !entry.page.text.trim().is_empty(),
+            "{} has an empty page",
+            entry.page.file
+        );
+        assert!(
+            entry.page.text.contains(entry.name),
+            "{} does not mention {}",
+            entry.page.file,
+            entry.name
+        );
+        for member in entry.members() {
+            if entry.name != "tools" {
+                assert!(
+                    entry.page.text.contains(member),
+                    "{} does not document {member}",
+                    entry.page.file
+                );
+            }
+        }
+        assert!(
+            INDEX.text.contains(entry.page.file),
+            "README.md does not link {}",
+            entry.page.file
+        );
+    }
+    let tools_page = EXPOSED
+        .iter()
+        .find(|e| e.name == "tools")
+        .unwrap()
+        .page
+        .text;
+    for tool in script_tools() {
+        assert!(
+            tools_page.contains(tool.name),
+            "tools.md does not list {}",
+            tool.name
+        );
+    }
+}
+
+#[test]
+fn the_reference_documents_everything_from_the_code() {
+    use super::api::Kind;
+    use super::reference;
+    let dir = std::env::temp_dir();
+    let r = reference::build(&dir, None, false).unwrap();
+    for e in EXPOSED.iter().filter(|e| e.kind == Kind::Function) {
+        let found: Vec<_> = r.functions.iter().filter(|f| f.name == e.name).collect();
+        assert!(!found.is_empty(), "{} is not in the reference", e.name);
+        for f in found {
+            assert!(!f.doc.is_empty(), "{} has no doc comment", f.signature);
+            assert!(
+                f.params.iter().all(|p| p.kind != "?" && p.name != "_"),
+                "{} has untyped params",
+                f.signature
+            );
+        }
+    }
+    for e in EXPOSED.iter().filter(|e| e.kind == Kind::Type) {
+        let t = r.types.iter().find(|t| t.name == e.name).expect("type");
+        assert!(!t.doc.is_empty(), "{} has no doc comment", t.name);
+        for member in e.members() {
+            let m = t.members.iter().find(|m| m.name == member);
+            let m = m.unwrap_or_else(|| panic!("{}.{member} is not in the reference", t.name));
+            assert!(!m.doc.is_empty(), "{} has no doc comment", m.signature);
+        }
+    }
+    assert_eq!(r.tools.len(), script_tools().count());
+    for (t, tool) in r.tools.iter().zip(script_tools()) {
+        let keys = tool.input_schema["properties"].as_object().unwrap().len() - 1;
+        assert_eq!(t.arguments.len(), keys, "{}", t.name);
+        assert!(!t.returns.is_empty());
+    }
+    for d in &r.data_types {
+        assert!(!d.doc.is_empty(), "data type {} has no doc comment", d.name);
+        for f in &d.fields {
+            assert!(
+                !f.doc.is_empty(),
+                "{}.{} has no doc comment",
+                d.name,
+                f.name
+            );
+        }
+    }
+    assert!(r.builtins.is_empty());
+
+    let one = reference::build(&dir, Some("resin_slice"), false).unwrap();
+    assert_eq!(one.tools.len(), 1);
+    assert!(one.functions.is_empty());
+    for name in ["SliceReport", "ResinFormat"] {
+        assert!(
+            one.data_types.iter().any(|d| d.name == name),
+            "{name} did not come along"
+        );
+    }
+    assert!(reference::build(&dir, Some("nope"), false).is_err());
+    for name in ["save", "Artifact.save"] {
+        let member = reference::build(&dir, Some(name), false).unwrap();
+        assert_eq!(member.types.len(), 1, "{name}");
+        assert_eq!(member.types[0].members.len(), 1, "{name}");
+    }
+    assert!(!reference::build(&dir, Some("trim"), true)
+        .unwrap()
+        .builtins
+        .is_empty());
+}
+
+#[test]
+fn tool_functions_carry_their_docs_in_the_rhai_metadata() {
+    let dir = std::env::temp_dir();
+    let session = std::rc::Rc::new(super::Session::new(&dir, Frontend::Mcp, None));
+    let engine = super::engine::build(&session, &Limits::default(), &dir);
+    let meta: serde_json::Value =
+        serde_json::from_str(&engine.gen_fn_metadata_to_json(false).unwrap()).unwrap();
+    let slice = meta["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "resin_slice" && f["numParams"] == 1)
+        .expect("resin_slice(args)");
+    assert_eq!(slice["params"][0]["name"], "args");
+    assert_eq!(slice["returnType"], "Map");
+    let doc = slice["docComments"].to_string();
+    assert!(doc.contains("`input` (string, required)"), "{doc}");
+    assert!(doc.contains("Returns: SliceReport"), "{doc}");
+}

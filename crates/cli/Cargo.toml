@@ -1,0 +1,26 @@
+[package]
+name = "slicecraft"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+version.workspace = true
+description = "3MF and resin slice files for people and AI agents: CLI, MCP, and scripts"
+
+[[bin]]
+name = "slicecraft"
+path = "src/main.rs"
+
+[dependencies]
+slicecraft-application = { path = "../application" }
+slicecraft-domain = { path = "../domain" }
+slicecraft-formats = { path = "../formats" }
+slicecraft-render = { path = "../render" }
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+rhai = { version = "1.27", features = ["serde", "metadata"] }
+schemars = "1"
+rmcp = { version = "3.11.0", features = ["transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.54.1", default-features = false, features = ["rt"] }

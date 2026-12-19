@@ -1,0 +1,13 @@
+[package]
+name = "slicecraft-domain"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+version.workspace = true
+description = "Meshes, printers, and slicing rules for slicecraft"
+
+[dependencies]
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

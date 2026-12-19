@@ -1,0 +1,13 @@
+[package]
+name = "slicecraft-render"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+version.workspace = true
+description = "Previews, thumbnails, and layer pictures for slicecraft"
+
+[dependencies]
+slicecraft-application = { path = "../application" }
+slicecraft-domain = { path = "../domain" }
+anyhow = "1"
+png = "0.17"

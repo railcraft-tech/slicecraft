@@ -1,0 +1,45 @@
+# tools
+
+Each MCP tool is a function of the same name. Call it with a map of its arguments, or with none:
+
+```rhai
+let info = mesh_info(#{ input: "part.stl" });
+let all = printers_list();
+```
+
+- `cwd` is set by the run; a script cannot pass it.
+- A tool with a `format` argument returns data (`format: "json"`) unless the call says otherwise, so results are maps and arrays.
+- A tool that makes a picture (`mesh_render`, `resin_layer`, `resin_preview`) returns an [Artifact](Artifact.md) when `output` is `inline`; with a path it writes the file and returns the Artifact too.
+- An Artifact passed as an argument becomes the path of a temporary file holding it.
+- A failed tool throws a [ToolError](ToolError.md).
+
+The tools:
+
+| Function | Does |
+|---|---|
+| `printers_list` | The printers slicecraft knows |
+| `printers_show` | One printer's LCD, formats, volume, slots |
+| `mesh_info` | Size, volume, and whether an STL or 3MF is closed |
+| `mesh_transform` | Scale, rotate, mirror, move, centre, drop into a new file |
+| `mesh_convert` | STL to 3MF and back |
+| `mesh_render` | A shaded PNG of a model |
+| `resin_slice` | Slice to `.goo` or `.ctb` |
+| `resin_info` | What a slice file holds |
+| `resin_layer` | One layer as a PNG |
+| `resin_preview` | The stored preview picture |
+| `resin_edit` | A copy with new settings or in the other format |
+| `resin_settings` | The settings a slice starts from |
+| `fdm_project` | A multi-filament OrcaSlicer/ElegooSlicer project 3MF |
+| `fdm_info` | Printer, filaments, objects, and paint of a project |
+| `fdm_assign` | Objects and parts on filament slots |
+| `fdm_paint` | Paint triangles by height band, box, or direction |
+| `fdm_thumbnail` | A PNG thumbnail block in G-code |
+| `script_list` | Scripts named in `slicecraft.yaml` |
+| `script_api` | These pages |
+| `script_reference` | The full reference generated from the code: every function's parameters, types, return type, and doc comment, and every result structure's fields |
+| `skills_install` | Write the bundled agent skills |
+
+```rhai
+let picture = resin_layer(#{ input: "part.goo", index: -1, output: "inline" });
+emit(picture);
+```

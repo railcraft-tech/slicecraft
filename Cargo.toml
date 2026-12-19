@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/domain",
+    "crates/application",
+    "crates/formats",
+    "crates/render",
+    "crates/cli",
+]
+
+[workspace.package]
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+version = "0.1.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+opt-level = 3
+
+# Slicing rasterises layers of up to 15120 x 6230 pixels and encodes them.
+# Unoptimised, a 16K print takes minutes, so the hot crates are optimised
+# even in debug builds.
+[profile.dev.package.slicecraft-domain]
+opt-level = 3
+
+[profile.dev.package.slicecraft-formats]
+opt-level = 3
+
+[profile.dev.package.slicecraft-render]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

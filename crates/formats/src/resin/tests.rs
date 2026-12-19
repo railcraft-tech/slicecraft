@@ -1,0 +1,104 @@
+//! Whole-file round trips through the ports, as the slicer uses them.
+
+use std::path::PathBuf;
+
+use slicecraft_application::ports::ResinFiles;
+use slicecraft_domain::printer::{saturn4_ultra_16k, ResinFormat};
+use slicecraft_domain::resin::{
+    Plate, Preview, PrintPlan, ResinSettings, Runs, SliceJob, SliceSummary,
+};
+
+use super::ResinFileStore;
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("slicecraft-formats-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+fn job(plate: Plate, settings: ResinSettings) -> SliceJob {
+    let mut preview = Preview::blank(64, 64);
+    preview
+        .rgb
+        .iter_mut()
+        .enumerate()
+        .for_each(|(i, v)| *v = (i % 251) as u8);
+    SliceJob {
+        machine_name: "Elegoo Saturn 4 Ultra 16K".into(),
+        plate,
+        mirrored: true,
+        plan: PrintPlan::new(&settings, 0.25),
+        settings,
+        previews: vec![preview.clone(), preview],
+    }
+}
+
+#[test]
+fn both_formats_write_what_they_read() {
+    let machine = saturn4_ultra_16k();
+    let plate = machine.resin().unwrap().plate;
+    let settings = machine.resin().unwrap().defaults.clone();
+    for format in [ResinFormat::Goo, ResinFormat::Ctb] {
+        let path = temp(&format!("round.{}", format.extension()));
+        let job = job(plate, settings.clone());
+        let store = ResinFileStore;
+        let encoder = store.encoder(format);
+        let mut writer = store.create(&path, format).unwrap();
+        writer.begin(&job).unwrap();
+        for layer in &job.plan.layers {
+            let i = layer.index;
+            let data = encoder.encode(i, plate.width_px, plate.height_px, &mut |sink| {
+                sink.run(100 + i, 200, 300, 255);
+                sink.run(100 + i, 600, 1, 128);
+                sink.run(6229, 15000, 120, 255);
+            });
+            writer.layer(&job, layer, &data).unwrap();
+        }
+        let summary = SliceSummary {
+            layers: 5,
+            height_mm: 0.25,
+            print_seconds: 123.0,
+            volume_ml: 1.5,
+            volume_mm3: 1500.0,
+            ..SliceSummary::default()
+        };
+        writer.finish(&job, &summary).unwrap();
+
+        let mut reader = store.open(&path).unwrap();
+        let info = reader.info().clone();
+        assert_eq!(info.format, format);
+        assert_eq!(info.machine_name, "Elegoo Saturn 4 Ultra 16K", "{format:?}");
+        assert_eq!(info.plate.width_px, 15120);
+        assert_eq!(info.plate.height_px, 6230);
+        assert!((info.plate.pixel_mm[0] - 0.014).abs() < 1e-6);
+        assert!(info.mirrored);
+        assert_eq!(info.layers.len(), 5);
+        assert_eq!(info.layers[4].z, 0.25);
+        assert_eq!(info.layers[0].exposure, settings.bottom_exposure);
+        assert_eq!(info.print_seconds, 123.0);
+        assert!(
+            (info.volume_ml - 1.5).abs() < 1e-6,
+            "{format:?} {}",
+            info.volume_ml
+        );
+        let s = &info.settings;
+        assert_eq!(s.exposure, settings.exposure, "{format:?}");
+        assert_eq!(s.lift_height, 0.05, "{format:?}");
+        assert_eq!(s.lift_height2, 0.0);
+        assert_eq!(s.wait_before_cure, settings.wait_before_cure, "{format:?}");
+        assert_eq!(s.bottom_layers, settings.bottom_layers);
+        for i in [0u32, 4] {
+            let mut runs = Runs::default();
+            reader.decode_layer(i, &mut runs).unwrap();
+            assert_eq!(runs.at(200, 100 + i), 255, "{format:?}");
+            assert_eq!(runs.at(499, 100 + i), 255);
+            assert_eq!(runs.at(500, 100 + i), 0);
+            assert!(runs.at(600, 100 + i) >= 128, "{format:?}");
+            assert_eq!(runs.at(15119, 6229), 255);
+        }
+        let previews = reader.previews().unwrap();
+        assert_eq!(previews.len(), 2);
+        assert!(previews[0].rgb.iter().any(|&v| v > 0));
+        let _ = std::fs::remove_file(&path);
+    }
+}

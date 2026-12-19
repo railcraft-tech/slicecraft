@@ -1,0 +1,195 @@
+//! slicecraft — 3MF projects and resin slice files for people and AI
+//! agents, as a CLI, an MCP server, and Rhai scripts.
+
+use std::io::Write;
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+use crate::commands::output::{Frontend, Outcome};
+use crate::commands::{fdm, mesh, printers, resin, script as script_cmd, skills};
+
+mod commands;
+mod script;
+
+#[derive(Parser)]
+#[command(
+    name = "slicecraft",
+    version,
+    about = "3MF projects and resin slicing for the CLI, MCP, and scripts"
+)]
+struct Cli {
+    /// Working directory. Relative paths and slicecraft.yaml are resolved from it.
+    #[arg(long, global = true)]
+    cwd: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Printers slicecraft knows.
+    Printers {
+        #[command(subcommand)]
+        kind: PrintersKind,
+    },
+    /// STL and 3MF models.
+    Mesh {
+        #[command(subcommand)]
+        kind: MeshKind,
+    },
+    /// Resin printing: slice to .goo or .ctb and work with slice files.
+    Resin {
+        #[command(subcommand)]
+        kind: ResinKind,
+    },
+    /// Multi-filament FDM projects for OrcaSlicer and ElegooSlicer.
+    Fdm {
+        #[command(subcommand)]
+        kind: FdmKind,
+    },
+    /// Rhai scripts over the same commands.
+    Script {
+        #[command(subcommand)]
+        kind: ScriptKind,
+    },
+    /// Agent skills bundled in this binary.
+    Skills {
+        #[command(subcommand)]
+        kind: SkillsKind,
+    },
+    /// Serve every command as an MCP tool on standard input and output.
+    Mcp,
+}
+
+#[derive(Subcommand)]
+enum PrintersKind {
+    /// List the printers.
+    List(printers::ListArgs),
+    /// Show one printer.
+    Show(printers::ShowArgs),
+}
+
+#[derive(Subcommand)]
+enum MeshKind {
+    /// Size, volume, and whether the mesh is closed.
+    Info(mesh::InfoArgs),
+    /// Scale, rotate, mirror, move, centre, or drop, into a new file.
+    Transform(mesh::TransformArgs),
+    /// STL to 3MF and back.
+    Convert(mesh::ConvertArgs),
+    /// A shaded PNG of the model.
+    Render(mesh::RenderArgs),
+}
+
+#[derive(Subcommand)]
+enum ResinKind {
+    /// Slice a model into a .goo or .ctb file.
+    Slice(resin::SliceArgs),
+    /// What a slice file holds.
+    Info(resin::InfoArgs),
+    /// One layer as a PNG.
+    Layer(resin::LayerArgs),
+    /// The preview picture of a slice file.
+    Preview(resin::PreviewArgs),
+    /// Copy a slice file with new settings or in another format.
+    Edit(resin::EditArgs),
+    /// The settings a slice starts from.
+    Settings(resin::SettingsArgs),
+}
+
+#[derive(Subcommand)]
+enum FdmKind {
+    /// Build a project 3MF with objects on filament slots.
+    Project(fdm::ProjectArgs),
+    /// Printer, filaments, objects, and paint of a project.
+    Info(fdm::InfoArgs),
+    /// Put objects or parts on filament slots.
+    Assign(fdm::AssignArgs),
+    /// Paint triangles with a filament by height, box, or direction.
+    Paint(fdm::PaintArgs),
+    /// Add a PNG thumbnail block to G-code.
+    Thumbnail(fdm::ThumbnailArgs),
+}
+
+#[derive(Subcommand)]
+enum ScriptKind {
+    /// Run a script. Every MCP tool is a function in it.
+    Run(script_cmd::RunArgs),
+    /// List the scripts named in slicecraft.yaml.
+    List(script_cmd::ListArgs),
+    /// Document the names a script can use.
+    Api(script_cmd::ApiArgs),
+    /// The full reference: functions, arguments, types, and doc comments from the code.
+    Reference(script_cmd::ReferenceArgs),
+}
+
+#[derive(Subcommand)]
+enum SkillsKind {
+    /// Write the bundled skills into .claude/skills.
+    Install(skills::InstallArgs),
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let cwd = match cli
+        .cwd
+        .clone()
+        .map_or_else(std::env::current_dir, std::fs::canonicalize)
+    {
+        Ok(cwd) => cwd,
+        Err(err) => {
+            eprintln!("slicecraft: working directory: {err}");
+            std::process::exit(2);
+        }
+    };
+    let outcome = match cli.command {
+        Command::Mcp => match commands::mcp::serve() {
+            Ok(()) => return,
+            Err(err) => Outcome::error(1, format!("slicecraft: mcp: {err:#}\n")),
+        },
+        Command::Printers { kind } => match kind {
+            PrintersKind::List(a) => printers::list(&cwd, &a),
+            PrintersKind::Show(a) => printers::show(&cwd, &a),
+        },
+        Command::Mesh { kind } => match kind {
+            MeshKind::Info(a) => mesh::info(&cwd, &a),
+            MeshKind::Transform(a) => mesh::transform(&cwd, &a),
+            MeshKind::Convert(a) => mesh::convert(&cwd, &a),
+            MeshKind::Render(a) => mesh::render(&cwd, &a),
+        },
+        Command::Resin { kind } => {
+            resin::enable_progress();
+            match kind {
+                ResinKind::Slice(a) => resin::slice(&cwd, &a),
+                ResinKind::Info(a) => resin::info(&cwd, &a),
+                ResinKind::Layer(a) => resin::layer(&cwd, &a),
+                ResinKind::Preview(a) => resin::preview(&cwd, &a),
+                ResinKind::Edit(a) => resin::edit(&cwd, &a),
+                ResinKind::Settings(a) => resin::settings_list(&cwd, &a),
+            }
+        }
+        Command::Fdm { kind } => match kind {
+            FdmKind::Project(a) => fdm::project(&cwd, &a),
+            FdmKind::Info(a) => fdm::info(&cwd, &a),
+            FdmKind::Assign(a) => fdm::assign(&cwd, &a),
+            FdmKind::Paint(a) => fdm::paint(&cwd, &a),
+            FdmKind::Thumbnail(a) => fdm::thumbnail(&cwd, &a),
+        },
+        Command::Script { kind } => match kind {
+            ScriptKind::Run(a) => script_cmd::run(&cwd, &a, Frontend::Cli),
+            ScriptKind::List(a) => script_cmd::list(&cwd, &a),
+            ScriptKind::Api(a) => script_cmd::api(&cwd, &a),
+            ScriptKind::Reference(a) => script_cmd::reference(&cwd, &a),
+        },
+        Command::Skills { kind } => match kind {
+            SkillsKind::Install(a) => skills::install(&cwd, &a),
+        },
+    };
+    let output = outcome.deliver(Frontend::Cli);
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(output.stdout.as_bytes());
+    let _ = stdout.flush();
+    eprint!("{}", output.stderr);
+    std::process::exit(output.code);
+}
