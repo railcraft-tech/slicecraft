@@ -10,15 +10,15 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde::Deserialize;
 use slicecraft_application::config::Config;
-use slicecraft_application::ports::{MeshFiles, ResinFiles, SliceInfo};
+use slicecraft_application::ports::{ResinFiles, SliceInfo};
 use slicecraft_application::resin::{self as usecase, RewriteRequest, SliceRequest};
 use slicecraft_domain::printer::{self, Printer, ResinFormat, ResinMachine};
 use slicecraft_domain::resin::{ResinSettings, Runs, SliceSummary};
-use slicecraft_formats::mesh_file::MeshFileStore;
 use slicecraft_formats::resin::ResinFileStore;
 use slicecraft_render::{preview_png, LayerPng, LayerPngOptions, SoftwareRenderer};
 
 use super::args::{parse_pairs, threads, OutputFormat};
+use super::files::Files;
 use super::load_config;
 use super::output::{place, refuse_overwrite, written, MediaType, Outcome, Target, INLINE};
 
@@ -240,7 +240,7 @@ pub fn duration(seconds: f64) -> String {
     format!("{}h {:02}m {:02}s", s / 3600, s % 3600 / 60, s % 60)
 }
 
-pub fn slice(cwd: &Path, args: &SliceArgs) -> Outcome {
+pub fn slice(cwd: &Path, files: &Files, args: &SliceArgs) -> Outcome {
     Outcome::from_result((|| {
         let config = load_config(cwd)?;
         let (printer, machine) = resin_printer(&config, args.printer.as_deref())?;
@@ -257,9 +257,12 @@ pub fn slice(cwd: &Path, args: &SliceArgs) -> Outcome {
         };
         let output = match &args.output {
             Some(path) => place(cwd, path),
+            None if Files::is_memory(&args.input) => {
+                bail!("give output: {} is a memory project", args.input.display())
+            }
             None => input.with_extension(format.extension()),
         };
-        refuse_overwrite(&output, &[&input])?;
+        files.guard(cwd, &output, &[&args.input])?;
         if let Some(ext) = output.extension().and_then(|e| e.to_str()) {
             if let Some(named) = ResinFormat::of_extension(ext) {
                 if named != format {
@@ -273,7 +276,7 @@ pub fn slice(cwd: &Path, args: &SliceArgs) -> Outcome {
             }
         }
         let settings = settings(&machine, &config, &args.set)?;
-        let scene = MeshFileStore.read(&input)?;
+        let scene = files.scene(cwd, &args.input)?;
         let mut mesh = scene.world_mesh();
         if mesh.is_empty() {
             bail!("{} has no triangles", input.display());

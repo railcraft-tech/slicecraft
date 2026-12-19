@@ -9,7 +9,7 @@ use slicecraft_application::ports::MeshFiles;
 use slicecraft_domain::scene::{Object, Scene};
 
 use crate::stl;
-use crate::threemf::{self, Layout, Package};
+use crate::threemf::{self, Compression, Layout, Package};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeshFormat {
@@ -83,6 +83,16 @@ pub(crate) fn read_raw(path: &Path) -> Result<Package> {
 /// `path` and renamed into place, so a failed write leaves any earlier file
 /// as it was. STL gets the solid parts only.
 pub fn write_package(package: &Package, layout: Layout, path: &Path) -> Result<()> {
+    write_package_with(package, layout, path, Compression::Normal)
+}
+
+/// [`write_package`] with a choice of 3MF compression.
+pub fn write_package_with(
+    package: &Package,
+    layout: Layout,
+    path: &Path,
+    compression: Compression,
+) -> Result<()> {
     let format = MeshFormat::of_path(path)?;
     create_parent(path)?;
     let temp = temp_beside(path);
@@ -91,9 +101,12 @@ pub fn write_package(package: &Package, layout: Layout, path: &Path) -> Result<(
             File::create(&temp).with_context(|| format!("cannot write {}", path.display()))?;
         match format {
             MeshFormat::Stl => stl::write(&package.scene.world_mesh(), file),
-            MeshFormat::ThreeMf => {
-                threemf::write(package, layout, BufWriter::with_capacity(1 << 20, file))
-            }
+            MeshFormat::ThreeMf => threemf::write_with(
+                package,
+                layout,
+                BufWriter::with_capacity(1 << 20, file),
+                compression,
+            ),
         }?;
         std::fs::rename(&temp, path).with_context(|| format!("cannot write {}", path.display()))
     })();

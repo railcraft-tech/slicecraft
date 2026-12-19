@@ -53,8 +53,40 @@ slicecraft fdm paint p3.3mf -o p4.3mf --object Lid --slot 3 --z 10-12 --subdivid
 - `fdm edit` targets are `OBJECT` or `OBJECT/PART` by index or name. Renames apply first; other targets may use old or new names. Removals apply last.
 - `--add OBJECT+=FILE` takes the file in the frame of the object's own source file, so an inlay exported with the body lands in place wherever the object was arranged; `--frame plate` takes plate coordinates instead. Part groups in `fdm project` do the same in one call.
 - `--set` per object or part takes process settings only; printer and filament settings (nozzle, temperatures, filament keys) are refused there and belong in `fdm settings --set`.
-- Painting uses the slicers' own colour-painting code; triangles crossing a band edge are split in the paint code down to `--subdivide` mm, never in the mesh.
-- `mesh render` draws a project in its filament colours.
+- Painting uses the slicers' own colour-painting code; triangles crossing a region's edge are split in the paint code down to `--subdivide` mm, never in the mesh, also over earlier paint, so two regions that meet leave no seam.
+- `mesh render` draws a project in its filament colours, split paint included.
+
+## Paint a figure
+
+`fdm paint` takes a list of ops (`--op JSON`, repeated; `ops` over MCP), applied in order, later over earlier, in one read and one write. Each paint op has `slot` (0 erases) and a selection; everything given must hold:
+
+| Selection | Paints |
+|---|---|
+| `z: [FROM, TO]`, `box: [X0,Y0,Z0,X1,Y1,Z1]`, `facing` | Bands, boxes, tops |
+| `sphere: [X,Y,Z,R]`, `ellipsoid: [X,Y,Z,RX,RY,RZ]`, `cylinder: [X0,Y0,Z0,X1,Y1,Z1,R]` | Eyes, buttons, straps, sleeves |
+| `view` + `polygon: [[u,v], ...]` | A shape drawn in the front, back, left, right, top, or bottom view (front: u = X, v = Z), on what that view sees (`depth: visible`, the default), or through (`depth: through`), or in `depth_range` |
+| `view` + `image` + `palette` + `frame` | A label picture over a `mesh render` frame: each palette colour paints its slot |
+| `shell: N`, `shell_at: [X,Y,Z]` | One separate piece (`mesh info` lists the shells) |
+| `fill: {seed: [X,Y,Z], max_angle, seed_angle}` | A bucket fill over the surface, stopped by creases, by bending away from the seed, and by other slots |
+| `only: [S]`, `except: [S]` | Over these slots only, or never over them; alone, `{"slot": 4, "only": [3]}` recolours |
+
+Other ops: `{"despeckle": 2}` gives islands under 2 mm² the slot around them; `{"slot": 3, "grow": 0.4}` and `{"slot": 3, "shrink": 0.4}` move a slot's border over the surface.
+
+```text
+slicecraft mesh render fig.3mf --view front --size 1024 --grid 10 -o front.png
+# frame: front view, 1024x1024 px, 0.1664 mm/px, origin [39.773, 160.227]; ...
+slicecraft fdm paint fig.3mf -o painted.3mf \
+  --op '{"slot": 4, "view": "front", "polygon": [[122,128],[150,118],[162,95],[140,78],[118,115]]}' \
+  --op '{"slot": 2, "view": "front", "frame": {"origin": [39.773, 160.227], "mm_per_px": 0.1664}, "polygon": [[150,840],[360,840],[360,940],[150,940]]}' \
+  --op '{"slot": 3, "fill": {"seed": [125, 125, 11]}}' \
+  --op '{"despeckle": 2}'
+```
+
+- `mesh render` prints the frame of every picture; `--origin U,V --mm-per-px S` fixes it, so pictures of the same view line up and polygons or label pictures in pixels map to millimetres. `--grid 10` draws labelled millimetre lines to read coordinates off the picture; `--paint JSON` shows ops as if applied, without writing.
+- From one view, `depth: visible` paints faces turned towards it (`max_angle`, 89 degrees by default). Four views with `max_angle` about 50 cover a figure all round, each face from the view it faces.
+- `fdm info` of a painted project lists the surface per slot and specks under 1 mm², which cost filament changes.
+
+In a script, keep the project in memory between calls (`output: "mem:fig"`) and write it once with `fdm_save`: see the scripting guide's [memory page](scripting-api/memory.md).
 
 Export one part, a support blocker for example, with `slicecraft mesh convert project.3mf -o blocker.stl --part 1/2` (`--frame object` for its source file's coordinates). An STL holds printed parts only: with none, `mesh convert` refuses instead of writing an empty file; `--parts all` includes modifiers and blockers.
 

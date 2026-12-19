@@ -57,7 +57,7 @@ pub fn object_slots(o: &slicecraft_domain::scene::Object) -> Vec<u32> {
         .map(|k| o.part_slot(k))
         .collect();
     for part in o.parts.iter().filter(|p| p.kind.is_solid()) {
-        for (_, code) in &part.paint {
+        for (_, code) in part.paint.iter() {
             if let Ok(tree) = slicecraft_domain::fdm::paint::PaintTree::decode(code) {
                 let mut states = Vec::new();
                 tree.states(&mut states);

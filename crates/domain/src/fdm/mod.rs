@@ -4,6 +4,8 @@
 mod color;
 pub mod gcode;
 pub mod paint;
+pub mod region;
+pub mod surface;
 
 pub use color::Color;
 

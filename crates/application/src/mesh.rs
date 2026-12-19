@@ -1,6 +1,7 @@
 //! Mesh use cases: inspect, transform, and place models.
 
 use serde::{Deserialize, Serialize};
+use slicecraft_domain::geometry::Bounds;
 use slicecraft_domain::geometry::Transform;
 use slicecraft_domain::mesh::MeshStats;
 use slicecraft_domain::scene::{ObjectInfo, Scene};
@@ -66,10 +67,91 @@ pub struct SceneReport {
     pub stats: MeshStats,
     /// 3MF metadata as name and value: Title, Designer, Application, ...
     pub metadata: Vec<(String, String)>,
+    /// Separate pieces of each object's printed parts, numbered as
+    /// `fdm_paint` `shell` takes them: at most the 100 largest per object.
+    pub shells: Vec<ShellInfo>,
+}
+
+/// One shell: a piece of a part joined through shared vertices.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct ShellInfo {
+    /// The object, as fdm_info numbers it.
+    pub object: usize,
+    /// The shell's number in its object, over its printed parts in order.
+    pub shell: usize,
+    /// The part it is in.
+    pub part: usize,
+    /// Triangles.
+    pub triangles: usize,
+    /// Surface, mm².
+    pub area: f64,
+    /// Plate coordinates, mm.
+    pub bounds: Bounds,
+}
+
+/// Shells listed per object at most.
+const SHELLS_LISTED: usize = 100;
+
+/// The shells of every object's printed parts.
+pub fn shells(scene: &Scene) -> (Vec<ShellInfo>, Vec<usize>) {
+    use slicecraft_domain::geometry::{cross, length, sub, widen};
+    let mut out = Vec::new();
+    let mut counts = Vec::new();
+    for (i, o) in scene.objects.iter().enumerate() {
+        let mut list: Vec<ShellInfo> = Vec::new();
+        let mut offset = 0;
+        for (k, part) in o.parts.iter().enumerate() {
+            if !part.kind.is_solid() {
+                continue;
+            }
+            let (ids, count) = slicecraft_domain::fdm::surface::shells(
+                &part.mesh.triangles,
+                part.mesh.vertices.len(),
+            );
+            let t = part.transform.then(&o.transform);
+            let world: Vec<_> = part
+                .mesh
+                .vertices
+                .iter()
+                .map(|v| t.apply(widen(*v)))
+                .collect();
+            let start = list.len();
+            for n in 0..count {
+                list.push(ShellInfo {
+                    object: i,
+                    shell: offset + n,
+                    part: k,
+                    triangles: 0,
+                    area: 0.0,
+                    bounds: Bounds::EMPTY,
+                });
+            }
+            for (tri, id) in part.mesh.triangles.iter().zip(&ids) {
+                let s = &mut list[start + *id as usize];
+                let p = tri.map(|v| world[v as usize]);
+                s.triangles += 1;
+                s.area += length(cross(sub(p[1], p[0]), sub(p[2], p[0]))) / 2.0;
+                for q in p {
+                    s.bounds.add(q);
+                }
+            }
+            offset += count;
+        }
+        counts.push(list.len());
+        list.sort_by(|a, b| b.triangles.cmp(&a.triangles).then(a.shell.cmp(&b.shell)));
+        list.truncate(SHELLS_LISTED);
+        list.sort_by_key(|s| s.shell);
+        for s in &mut list {
+            s.area = (s.area * 100.0).round() / 100.0;
+        }
+        out.extend(list);
+    }
+    (out, counts)
 }
 
 pub fn report(scene: &Scene) -> SceneReport {
     SceneReport {
+        shells: shells(scene).0,
         objects: scene
             .objects
             .iter()
@@ -124,6 +206,22 @@ pub fn report_text(r: &SceneReport) -> String {
             out.push_str(&format!(", filament {f}"));
         }
         out.push('\n');
+        let shells: Vec<&ShellInfo> = r.shells.iter().filter(|s| s.object == o.index).collect();
+        if shells.len() > 1 {
+            for s in shells.iter().take(30) {
+                let b = &s.bounds;
+                out.push_str(&format!(
+                    "      shell {}: part {}, {} triangles, {:.1} mm², X {:.1}..{:.1} Y {:.1}..{:.1} Z {:.1}..{:.1}\n",
+                    s.shell, s.part, s.triangles, s.area, b.min[0], b.max[0], b.min[1], b.max[1], b.min[2], b.max[2]
+                ));
+            }
+            if shells.len() > 30 {
+                out.push_str(&format!(
+                    "      and {} more shell(s) in format json\n",
+                    shells.len() - 30
+                ));
+            }
+        }
     }
     out
 }

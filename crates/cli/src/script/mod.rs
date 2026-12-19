@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use rhai::{Dynamic, EvalAltResult, Position, Scope};
 
+use crate::commands::files::{Memory, Progress};
 use crate::commands::output::{
     write_file, written, Artifact, Frontend, Outcome, Product, ScratchDir, Target, Written,
 };
@@ -36,6 +37,8 @@ pub struct Request {
     /// Emitted files are also written here.
     pub output_dir: Option<PathBuf>,
     pub frontend: Frontend,
+    /// Hears a line after each tool call.
+    pub progress: Option<Progress>,
 }
 
 /// Rhai recurses on the native stack; an MCP blocking thread has 2 MiB.
@@ -62,7 +65,9 @@ fn run_here(cwd: &Path, request: Request) -> Outcome {
         Ok(args) => args,
         Err(err) => return Outcome::error(2, format!("slicecraft: script: ARGS: {err}\n")),
     };
-    let session = Rc::new(Session::new(cwd, request.frontend, request.output_dir));
+    let mut session = Session::new(cwd, request.frontend, request.output_dir);
+    session.progress = request.progress.clone();
+    let session = Rc::new(session);
     let outcome = {
         let engine = engine::build(&session, &request.limits, &request.imports);
         match engine.compile(&request.source) {
@@ -96,6 +101,12 @@ pub struct Session {
     notes: RefCell<String>,
     emitted: RefCell<Vec<Product>>,
     names: RefCell<BTreeSet<String>>,
+    /// Projects the run holds under `mem:` names.
+    pub memory: Memory,
+    /// Hears a line after each tool call.
+    pub progress: Option<Progress>,
+    /// Tool calls so far.
+    pub calls: Cell<u32>,
 }
 
 /// What a run may make in files and collected output.
@@ -114,6 +125,9 @@ impl Session {
             notes: RefCell::new(String::new()),
             emitted: RefCell::new(Vec::new()),
             names: RefCell::new(BTreeSet::new()),
+            memory: Memory::default(),
+            progress: None,
+            calls: Cell::new(0),
         }
     }
 
@@ -264,6 +278,13 @@ impl Session {
     }
 
     fn finish(&self, code: i32) -> Outcome {
+        let unsaved = self.memory.unsaved();
+        if !unsaved.is_empty() {
+            self.note(&format!(
+                "warning: memory projects not saved, now gone: {}. fdm_save writes one to a file\n",
+                unsaved.join(", ")
+            ));
+        }
         let mut products = Vec::new();
         let printed = self.printed.take();
         if !printed.is_empty() {

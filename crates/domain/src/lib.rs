@@ -14,3 +14,4 @@ pub mod printer;
 pub mod resin;
 pub mod scene;
 pub mod units;
+pub mod view;

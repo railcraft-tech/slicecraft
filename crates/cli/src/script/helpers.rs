@@ -73,6 +73,35 @@ pub mod run_api {
         Ok(path.display().to_string())
     }
 
+    /// The projects the run holds in memory: maps of `name` (`mem:NAME`),
+    /// `objects`, `triangles`, `mb` (megabytes held), and `saved` (whether
+    /// `fdm_save` wrote it since it last changed).
+    pub fn mem_list(ctx: NativeCallContext) -> Array {
+        session(&ctx)
+            .memory
+            .list()
+            .into_iter()
+            .map(|h| {
+                let mut m = rhai::Map::new();
+                m.insert("name".into(), h.name.into());
+                m.insert("objects".into(), Dynamic::from(h.objects as i64));
+                m.insert("triangles".into(), Dynamic::from(h.triangles as i64));
+                m.insert(
+                    "mb".into(),
+                    Dynamic::from((h.bytes as f64 / 1048576.0 * 10.0).round() / 10.0),
+                );
+                m.insert("saved".into(), Dynamic::from(h.saved));
+                Dynamic::from(m)
+            })
+            .collect()
+    }
+
+    /// Forget the memory project `name` (`mem:NAME` or `NAME`) to free its
+    /// memory. Returns whether there was one. Unsaved work in it is gone.
+    pub fn mem_drop(ctx: NativeCallContext, name: &str) -> bool {
+        session(&ctx).memory.drop_project(name)
+    }
+
     /// Whether `path` exists inside the run's directory.
     #[rhai_fn(return_raw)]
     pub fn file_exists(ctx: NativeCallContext, path: &str) -> Result<bool, Box<EvalAltResult>> {

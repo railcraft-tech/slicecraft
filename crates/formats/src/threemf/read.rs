@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Seek};
+use std::sync::Arc;
+use std::vec::IntoIter;
 
 use anyhow::{anyhow, bail, Context, Result};
 use quick_xml::events::Event;
@@ -10,15 +12,20 @@ use slicecraft_domain::geometry::Transform;
 use slicecraft_domain::mesh::Mesh;
 use slicecraft_domain::scene::{Object, Painted, Part, Scene};
 
+use super::scan::{parse_chunk, MeshData, Splitter};
 use super::xml::{attr, number};
 use super::{ObjectIds, Package, MODEL_PATH};
+
+/// Bytes of model text per chunk the workers parse.
+const CHUNK_BYTES: usize = 2 << 20;
 
 /// One `<object>` of a model file.
 #[derive(Debug, Default)]
 struct ObjectDef {
     name: Option<String>,
-    mesh: Option<Mesh>,
-    paint: Vec<(u32, Box<str>)>,
+    /// Shared: an object instanced several times is not copied.
+    mesh: Option<Arc<Mesh>>,
+    paint: Arc<Painted>,
     other_paint: Vec<(String, Painted)>,
     components: Vec<Component>,
 }
@@ -47,15 +54,22 @@ struct ModelFile {
 }
 
 pub fn read<R: Read + Seek>(input: R) -> Result<Package> {
+    read_chunked(input, CHUNK_BYTES)
+}
+
+/// [`read`], with model text parsed in chunks of `chunk` bytes.
+pub(super) fn read_chunked<R: Read + Seek>(input: R, chunk: usize) -> Result<Package> {
     let mut zip = zip::ZipArchive::new(input).context("not a 3MF: not a zip file")?;
     let root = root_model(&mut zip)?;
     let mut files: HashMap<String, ModelFile> = HashMap::new();
-    let main = parse_model(&mut zip, &root)?;
+    let main = parse_model(&mut zip, &root, chunk)?;
     let mut scene = Scene {
         metadata: main.metadata.clone(),
         ..Scene::default()
     };
     let mut ids = Vec::new();
+    // Each part's mesh, by file and object id; filled in at the end.
+    let mut meshes: Vec<(usize, usize, String, u32)> = Vec::new();
     let build = main.build;
     files.insert(
         root.clone(),
@@ -69,18 +83,25 @@ pub fn read<R: Read + Seek>(input: R) -> Result<Package> {
             .path
             .clone()
             .map_or_else(|| root.clone(), |p| normalize(&p));
-        let mut parts = Vec::new();
-        let mut part_ids = Vec::new();
+        let mut found = Vec::new();
         collect(
             &mut zip,
+            chunk,
             &mut files,
             &path,
             item.object,
             Transform::IDENTITY,
-            &mut parts,
-            &mut part_ids,
+            &mut found,
             0,
         )?;
+        let object = scene.objects.len();
+        let mut parts = Vec::new();
+        let mut part_ids = Vec::new();
+        for (part, id, file) in found {
+            meshes.push((object, parts.len(), file, id));
+            parts.push(part);
+            part_ids.push(id);
+        }
         let name = files[&path]
             .objects
             .get(&item.object)
@@ -97,6 +118,30 @@ pub fn read<R: Read + Seek>(input: R) -> Result<Package> {
             object: item.object,
             parts: part_ids,
         });
+    }
+    // Meshes are shared: a mesh used once moves into its part, one
+    // instanced several times is shared between its parts.
+    let mut uses: HashMap<(&str, u32), usize> = HashMap::new();
+    for (_, _, file, id) in &meshes {
+        *uses.entry((file.as_str(), *id)).or_default() += 1;
+    }
+    for (object, part, file, id) in &meshes {
+        let left = uses.get_mut(&(file.as_str(), *id)).expect("counted above");
+        *left -= 1;
+        let def = files
+            .get_mut(file)
+            .and_then(|f| f.objects.get_mut(id))
+            .expect("collected above");
+        let part = &mut scene.objects[*object].parts[*part];
+        if *left == 0 {
+            part.mesh = def.mesh.take().unwrap_or_default();
+            part.paint = std::mem::take(&mut def.paint);
+            part.other_paint = std::mem::take(&mut def.other_paint);
+        } else {
+            part.mesh = def.mesh.clone().unwrap_or_default();
+            part.paint = def.paint.clone();
+            part.other_paint = def.other_paint.clone();
+        }
     }
     let mut attachments = Vec::new();
     for i in 0..zip.len() {
@@ -153,22 +198,24 @@ fn root_model<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<String> {
 }
 
 /// Walk an object and its components down to meshes, composing transforms.
+/// Each part found comes with its object id and model file; its mesh is
+/// left empty.
 #[allow(clippy::too_many_arguments)]
 fn collect<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
+    chunk: usize,
     files: &mut HashMap<String, ModelFile>,
     path: &str,
     id: u32,
     outer: Transform,
-    parts: &mut Vec<Part>,
-    part_ids: &mut Vec<u32>,
+    found: &mut Vec<(Part, u32, String)>,
     depth: usize,
 ) -> Result<()> {
     if depth > 16 {
         bail!("components nest deeper than 16 levels at object {id} in {path}");
     }
     if !files.contains_key(path) {
-        let model = parse_model(zip, path)?;
+        let model = parse_model(zip, path, chunk)?;
         files.insert(path.to_string(), model);
     }
     let file = files.get_mut(path).expect("just inserted");
@@ -176,17 +223,15 @@ fn collect<R: Read + Seek>(
         .objects
         .get_mut(&id)
         .ok_or_else(|| anyhow!("{path}: no object with id {id}"))?;
-    // Build items may instance one object several times, so meshes are copied.
-    if let Some(mesh) = &def.mesh {
-        parts.push(Part {
+    // The mesh comes later: build items may instance one object several
+    // times, and only then must it be copied.
+    if def.mesh.is_some() {
+        let part = Part {
             name: def.name.clone().unwrap_or_else(|| format!("Part {id}")),
-            mesh: mesh.clone(),
             transform: outer,
-            paint: def.paint.clone(),
-            other_paint: def.other_paint.clone(),
             ..Part::default()
-        });
-        part_ids.push(id);
+        };
+        found.push((part, id, path.to_string()));
         return Ok(());
     }
     let components: Vec<(u32, Option<String>, Transform)> = def
@@ -201,12 +246,12 @@ fn collect<R: Read + Seek>(
         let sub = sub_path.map_or_else(|| path.to_string(), |p| normalize(&p));
         collect(
             zip,
+            chunk,
             files,
             &sub,
             object,
             transform.then(&outer),
-            parts,
-            part_ids,
+            found,
             depth + 1,
         )?;
     }
@@ -225,17 +270,49 @@ fn unit_scale(unit: &str) -> Result<f32> {
     })
 }
 
-fn parse_model<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, path: &str) -> Result<ModelFile> {
+fn parse_model<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    path: &str,
+    chunk: usize,
+) -> Result<ModelFile> {
     let entry = zip
         .by_name(path)
         .with_context(|| format!("the 3MF has no {path}"))?;
     let size = entry.size();
-    parse_model_xml(BufReader::with_capacity(1 << 20, entry), size)
-        .with_context(|| format!("in {path}"))
+    parse_model_stream(entry, size, chunk).with_context(|| format!("in {path}"))
 }
 
-fn parse_model_xml(input: impl std::io::BufRead, size_hint: u64) -> Result<ModelFile> {
-    let mut reader = Reader::from_reader(input);
+/// Parse a model file: the inflating thread cuts the mesh runs into
+/// chunks of about `chunk` bytes for the workers, and quick-xml reads the
+/// rest once they are done.
+fn parse_model_stream(input: impl Read, size_hint: u64, chunk: usize) -> Result<ModelFile> {
+    let threads = if size_hint < 4 * chunk as u64 {
+        1
+    } else {
+        crate::parallel::threads()
+    };
+    let mut splitter = Splitter::new(input, chunk);
+    let mut runs: Vec<MeshData> = Vec::new();
+    crate::parallel::ordered(
+        threads,
+        || splitter.next_chunk(),
+        |(run, bytes): (usize, Vec<u8>)| Ok((run, parse_chunk(&bytes)?)),
+        |(run, data)| {
+            if runs.len() <= run {
+                runs.resize_with(run + 1, MeshData::default);
+            }
+            runs[run].append(data);
+            Ok(())
+        },
+    )?;
+    runs.resize_with(splitter.runs, MeshData::default);
+    parse_skeleton(&splitter.skeleton, runs.into_iter())
+}
+
+/// The model file's text without the contents of its mesh runs, which
+/// `runs` holds in order.
+fn parse_skeleton(skeleton: &[u8], mut runs: IntoIter<MeshData>) -> Result<ModelFile> {
+    let mut reader = Reader::from_reader(skeleton);
     let mut buf = Vec::with_capacity(4096);
     let mut out = ModelFile::default();
     let mut scale = 1.0f32;
@@ -277,12 +354,19 @@ fn parse_model_xml(input: impl std::io::BufRead, size_hint: u64) -> Result<Model
                         ..ObjectDef::default()
                     };
                     current = Some((id, def));
-                    if vertices.capacity() == 0 {
-                        // About 50 bytes of XML per vertex and per triangle.
-                        let guess = (size_hint / 100) as usize;
-                        vertices.reserve(guess.min(1 << 24));
-                        triangles.reserve(guess.min(1 << 24));
-                    }
+                }
+                b"vertices" | b"triangles" if !empty => {
+                    let run = runs
+                        .next()
+                        .context("the mesh runs and the model text disagree")?;
+                    add_run(
+                        run,
+                        scale,
+                        &mut vertices,
+                        &mut triangles,
+                        &mut paint,
+                        &mut other_paint,
+                    );
                 }
                 b"vertex" => {
                     let x: f32 = number(e, b"x")?.context("vertex without x")?;
@@ -313,10 +397,11 @@ fn parse_model_xml(input: impl std::io::BufRead, size_hint: u64) -> Result<Model
                         let Some(name) = other_paint_name(a.key.local_name().as_ref()) else {
                             continue;
                         };
-                        let value = String::from_utf8_lossy(&a.value).into_owned();
-                        if value.is_empty() {
+                        if a.value.is_empty() {
                             continue;
                         }
+                        let value = String::from_utf8_lossy(&a.value);
+                        let value = quick_xml::escape::unescape(&value)?.into_owned();
                         match other_paint.iter_mut().find(|(n, _)| n == name) {
                             Some((_, list)) => list.push((t, value.into())),
                             None => other_paint.push((name.to_string(), vec![(t, value.into())])),
@@ -367,11 +452,11 @@ fn parse_model_xml(input: impl std::io::BufRead, size_hint: u64) -> Result<Model
                             if let Some(bad) = triangles.iter().flatten().find(|&&i| i >= count) {
                                 bail!("object {id}: triangle names vertex {bad} of {count}");
                             }
-                            def.mesh = Some(Mesh {
+                            def.mesh = Some(Arc::new(Mesh {
                                 vertices: std::mem::take(&mut vertices),
                                 triangles: std::mem::take(&mut triangles),
-                            });
-                            def.paint = std::mem::take(&mut paint);
+                            }));
+                            def.paint = Arc::new(std::mem::take(&mut paint));
                             def.other_paint = std::mem::take(&mut other_paint);
                         }
                         vertices.clear();
@@ -392,9 +477,46 @@ fn parse_model_xml(input: impl std::io::BufRead, size_hint: u64) -> Result<Model
     Ok(out)
 }
 
+/// Add a run's vertices and triangles to the object's, in `scale`.
+fn add_run(
+    run: MeshData,
+    scale: f32,
+    vertices: &mut Vec<[f32; 3]>,
+    triangles: &mut Vec<[u32; 3]>,
+    paint: &mut Painted,
+    other_paint: &mut Vec<(String, Painted)>,
+) {
+    let mut run = run;
+    if scale != 1.0 {
+        for v in &mut run.vertices {
+            *v = [v[0] * scale, v[1] * scale, v[2] * scale];
+        }
+    }
+    let offset = triangles.len() as u32;
+    if vertices.is_empty() {
+        *vertices = run.vertices;
+    } else {
+        vertices.extend_from_slice(&run.vertices);
+    }
+    if triangles.is_empty() {
+        *triangles = run.triangles;
+    } else {
+        triangles.extend_from_slice(&run.triangles);
+    }
+    let shift = move |(t, p): (u32, Box<str>)| (t + offset, p);
+    paint.extend(run.paint.into_iter().map(shift));
+    for (name, list) in run.other_paint {
+        let list = list.into_iter().map(shift);
+        match other_paint.iter_mut().find(|(n, _)| n == name) {
+            Some((_, mine)) => mine.extend(list),
+            None => other_paint.push((name.to_string(), list.collect())),
+        }
+    }
+}
+
 /// The project name of another per-triangle painting attribute, for the
 /// BBS names and PrusaSlicer's `slic3rpe:` ones.
-fn other_paint_name(local: &[u8]) -> Option<&'static str> {
+pub(super) fn other_paint_name(local: &[u8]) -> Option<&'static str> {
     Some(match local {
         b"paint_supports" | b"custom_supports" => "paint_supports",
         b"paint_seam" | b"custom_seam" => "paint_seam",
@@ -413,7 +535,9 @@ fn transform_attr(e: &quick_xml::events::BytesStart<'_>) -> Result<Transform> {
 
 #[cfg(test)]
 pub(super) fn parse_for_test(xml: &str) -> Result<usize> {
-    Ok(parse_model_xml(xml.as_bytes(), xml.len() as u64)?
-        .objects
-        .len())
+    Ok(
+        parse_model_stream(xml.as_bytes(), xml.len() as u64, CHUNK_BYTES)?
+            .objects
+            .len(),
+    )
 }

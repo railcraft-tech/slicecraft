@@ -5,6 +5,8 @@
 //! multi-material printing a part (or a whole object) names a filament
 //! slot, and single triangles can be painted with another one.
 
+use std::sync::Arc;
+
 use serde::Serialize;
 
 use crate::geometry::{Bounds, Transform};
@@ -37,10 +39,13 @@ pub struct Object {
 /// Painted triangles: triangle index and the slicer's code, in triangle order.
 pub type Painted = Vec<(u32, Box<str>)>;
 
+/// A part. The mesh and the colour paint are shared between copies, so a
+/// scene copies in time proportional to its parts, not its triangles; a
+/// change goes through `Arc::make_mut` or replaces them.
 #[derive(Debug, Clone, Default)]
 pub struct Part {
     pub name: String,
-    pub mesh: Mesh,
+    pub mesh: Arc<Mesh>,
     /// Part to object.
     pub transform: Transform,
     pub filament: Option<u32>,
@@ -49,7 +54,7 @@ pub struct Part {
     pub kind: PartKind,
     /// Painted triangles: index and the slicer's hex encoding of the
     /// triangle's colour split (`paint_color` / `slic3rpe:mmu_segmentation`).
-    pub paint: Vec<(u32, Box<str>)>,
+    pub paint: Arc<Painted>,
     /// The slicer's other per-triangle painting, kept as it is: support
     /// (`paint_supports`), seam (`paint_seam`), fuzzy skin
     /// (`paint_fuzzy_skin`), and `face_property`. Name, then triangle and
@@ -152,7 +157,7 @@ impl Object {
         Self {
             parts: vec![Part {
                 name: name.clone(),
-                mesh,
+                mesh: Arc::new(mesh),
                 ..Part::default()
             }],
             name,
@@ -182,7 +187,7 @@ impl Object {
     pub fn world_mesh(&self) -> Mesh {
         let mut out = Mesh::default();
         for part in self.parts.iter().filter(|p| p.kind.is_solid()) {
-            let mut m = part.mesh.clone();
+            let mut m = Mesh::clone(&part.mesh);
             m.transform(&part.transform.then(&self.transform));
             out.append(&m);
         }

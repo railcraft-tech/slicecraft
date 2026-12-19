@@ -15,6 +15,7 @@ fn eval(dir: &Path, source: &str) -> Outcome {
             limits: Limits::default(),
             output_dir: None,
             frontend: Frontend::Mcp,
+            progress: None,
         },
     )
 }
@@ -238,4 +239,50 @@ fn tool_warnings_reach_the_log() {
         "{}",
         out.notes
     );
+}
+
+#[test]
+fn memory_projects_are_painted_in_place_and_saved_once() {
+    let dir = crate::commands::output::ScratchDir::new("script-memory");
+    let mut stl = Vec::new();
+    slicecraft_formats::stl::write(
+        &slicecraft_domain::mesh::Mesh::cuboid([0.0; 3], [20.0, 20.0, 20.0]),
+        &mut stl,
+    )
+    .unwrap();
+    std::fs::write(dir.join("cube.stl"), stl).unwrap();
+    let out = eval(
+        &dir,
+        r#"
+        fdm_project(#{ input: ["cube.stl"], output: "mem:p", filament: ["PLA:#ffffff", "PLA:#ff0000"] });
+        fdm_paint(#{ input: "mem:p", output: "mem:p", ops: [
+            #{ slot: 2, view: "front", polygon: [[-100.0, -100.0], [400.0, -100.0], [400.0, 400.0], [-100.0, 400.0]] },
+            #{ slot: 2, facing: "up" }
+        ] });
+        // A failed call in place leaves the project as it was.
+        try { fdm_paint(#{ input: "mem:p", output: "mem:p", ops: [#{ slot: 9, facing: "up" }] }); } catch {}
+        let info = fdm_info(#{ input: "mem:p" });
+        print(info.painted);
+        let picture = mesh_render(#{ input: "mem:p", view: "front", size: 64, output: "inline" });
+        print(mem_list()[0].saved);
+        fdm_save(#{ input: "mem:p", output: "out/p.3mf", compression: "fast" });
+        print(mem_list()[0].saved);
+        fdm_paint(#{ input: "mem:p", output: "mem:q", ops: [#{ slot: 2, facing: "down" }] });
+        print(mem_drop("mem:p"));
+        "#,
+    );
+    assert_eq!(out.code, 0, "{}", out.notes);
+    let text = printed(&out);
+    assert!(text.contains("[[2, 4]]"), "{text}");
+    assert!(text.contains("false\ntrue\ntrue"), "{text}");
+    assert!(dir.join("out/p.3mf").is_file());
+    assert!(!dir.join("mem:p").exists());
+    // mem:q was never saved: the log says so.
+    assert!(
+        out.notes.contains("not saved, now gone: mem:q"),
+        "{}",
+        out.notes
+    );
+    let back = slicecraft_formats::orca::read(&dir.join("out/p.3mf")).unwrap();
+    assert_eq!(back.package.scene.objects[0].parts[0].paint.len(), 4);
 }

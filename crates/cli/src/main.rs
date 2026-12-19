@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+use crate::commands::files::Files;
 use crate::commands::output::{Frontend, Outcome};
 use crate::commands::{fdm, mesh, printers, resin, script as script_cmd, skills};
 
@@ -116,6 +117,8 @@ enum FdmKind {
     Paint(fdm::PaintArgs),
     /// Add a PNG thumbnail block to G-code.
     Thumbnail(fdm::ThumbnailArgs),
+    /// Write a project to a file (in scripts, a memory project).
+    Save(fdm::SaveArgs),
 }
 
 #[derive(Subcommand)]
@@ -166,15 +169,15 @@ fn main() {
             PrintersKind::Show(a) => printers::show(&cwd, &a),
         },
         Command::Mesh { kind } => match kind {
-            MeshKind::Info(a) => mesh::info(&cwd, &a),
-            MeshKind::Transform(a) => mesh::transform(&cwd, &a),
-            MeshKind::Convert(a) => mesh::convert(&cwd, &a),
-            MeshKind::Render(a) => mesh::render(&cwd, &a),
+            MeshKind::Info(a) => mesh::info(&cwd, &Files::DISK, &a),
+            MeshKind::Transform(a) => mesh::transform(&cwd, &Files::DISK, &a),
+            MeshKind::Convert(a) => mesh::convert(&cwd, &Files::DISK, &a),
+            MeshKind::Render(a) => mesh::render(&cwd, &Files::DISK, &a),
         },
         Command::Resin { kind } => {
             resin::enable_progress();
             match kind {
-                ResinKind::Slice(a) => resin::slice(&cwd, &a),
+                ResinKind::Slice(a) => resin::slice(&cwd, &Files::DISK, &a),
                 ResinKind::Info(a) => resin::info(&cwd, &a),
                 ResinKind::Layer(a) => resin::layer(&cwd, &a),
                 ResinKind::Preview(a) => resin::preview(&cwd, &a),
@@ -183,17 +186,18 @@ fn main() {
             }
         }
         Command::Fdm { kind } => match kind {
-            FdmKind::Project(a) => fdm::project(&cwd, &a),
-            FdmKind::Settings(a) => fdm::settings_cmd(&cwd, &a),
-            FdmKind::Edit(a) => fdm::edit(&cwd, &a),
-            FdmKind::Slice(a) => fdm::slice(&cwd, &a),
-            FdmKind::Info(a) => fdm::info(&cwd, &a),
-            FdmKind::Assign(a) => fdm::assign(&cwd, &a),
-            FdmKind::Paint(a) => fdm::paint(&cwd, &a),
-            FdmKind::Thumbnail(a) => fdm::thumbnail(&cwd, &a),
+            FdmKind::Project(a) => fdm::project(&cwd, &Files::DISK, &a),
+            FdmKind::Settings(a) => fdm::settings_cmd(&cwd, &Files::DISK, &a),
+            FdmKind::Edit(a) => fdm::edit(&cwd, &Files::DISK, &a),
+            FdmKind::Slice(a) => fdm::slice(&cwd, &Files::DISK, &a),
+            FdmKind::Info(a) => fdm::info(&cwd, &Files::DISK, &a),
+            FdmKind::Assign(a) => fdm::assign(&cwd, &Files::DISK, &a),
+            FdmKind::Paint(a) => fdm::paint(&cwd, &Files::DISK, &a),
+            FdmKind::Thumbnail(a) => fdm::thumbnail(&cwd, &Files::DISK, &a),
+            FdmKind::Save(a) => fdm::save(&cwd, &Files::DISK, &a),
         },
         Command::Script { kind } => match kind {
-            ScriptKind::Run(a) => script_cmd::run(&cwd, &a, Frontend::Cli),
+            ScriptKind::Run(a) => script_cmd::run(&cwd, &a, Frontend::Cli, None),
             ScriptKind::List(a) => script_cmd::list(&cwd, &a),
             ScriptKind::Api(a) => script_cmd::api(&cwd, &a),
             ScriptKind::Reference(a) => script_cmd::reference(&cwd, &a),

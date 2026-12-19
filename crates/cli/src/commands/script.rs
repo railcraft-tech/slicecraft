@@ -81,7 +81,14 @@ pub struct ApiArgs {
     pub object: Option<String>,
 }
 
-pub fn run(cwd: &Path, args: &RunArgs, frontend: Frontend) -> Outcome {
+/// Run a script. `progress` hears a line after each tool call, for MCP
+/// progress notifications.
+pub fn run(
+    cwd: &Path,
+    args: &RunArgs,
+    frontend: Frontend,
+    progress: Option<super::files::Progress>,
+) -> Outcome {
     let request = (|| {
         let (source, imports) = match (&args.code, &args.file, &args.name) {
             (Some(code), None, None) => (code.clone(), cwd.to_path_buf()),
@@ -124,6 +131,7 @@ pub fn run(cwd: &Path, args: &RunArgs, frontend: Frontend) -> Outcome {
             limits,
             output_dir: args.output_dir.as_ref().map(|d| place(cwd, d)),
             frontend,
+            progress,
         })
     })();
     match request {

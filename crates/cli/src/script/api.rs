@@ -196,6 +196,20 @@ pub static EXPOSED: &[Exposed] = &[
         members: Members::None,
     },
     Exposed {
+        name: "mem_list",
+        kind: Kind::Function,
+        summary: "The projects the run holds in memory under mem: names.",
+        page: page!("memory.md"),
+        members: Members::None,
+    },
+    Exposed {
+        name: "mem_drop",
+        kind: Kind::Function,
+        summary: "Forget a memory project to free its memory.",
+        page: page!("memory.md"),
+        members: Members::None,
+    },
+    Exposed {
         name: "ToolError",
         kind: Kind::MapShape,
         summary: "The map a failed tool throws: tool, code, message, and output.",

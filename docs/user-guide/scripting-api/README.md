@@ -10,6 +10,7 @@
 | [Artifact.md](Artifact.md) | Files commands make in memory (PNG pictures, JSON), and `artifact()` |
 | [run.md](run.md) | `ARGS`, `cwd`, `emit`, `print`, `debug` |
 | [files.md](files.md) | Reading and writing files inside the directory |
+| [memory.md](memory.md) | Projects held in memory between tool calls (`mem:NAME`), `mem_list`, `mem_drop` |
 | [ToolError.md](ToolError.md) | What a failed tool throws |
 | [language.md](language.md) | The Rhai language and the packages turned on |
 

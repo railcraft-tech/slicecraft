@@ -7,10 +7,12 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
+use self::files::Files;
 use self::output::Outcome;
 
 pub mod args;
 pub mod fdm;
+pub mod files;
 pub mod mcp;
 pub mod mesh;
 pub mod output;
@@ -27,8 +29,10 @@ pub struct Tool {
     pub read_only: bool,
     /// What a script gets back, and what `format: json` prints.
     pub returns: Returns,
-    /// Parses the arguments, `cwd` included, and runs the command. Nothing is delivered yet.
-    pub run: fn(&Value) -> Outcome,
+    /// Parses the arguments, `cwd` included, and runs the command with the
+    /// files it may use (in a script run, memory projects too). Nothing is
+    /// delivered yet.
+    pub run: fn(&Value, &Files) -> Outcome,
     #[cfg(test)]
     fields: fn() -> &'static [&'static str],
     #[cfg(test)]
@@ -80,7 +84,7 @@ macro_rules! tool {
         read_only: $read_only:expr,
         returns: $returns:expr,
         input_schema: $schema:expr,
-        run: |$cwd:ident, $args:ident: $ty:ty| $body:expr $(,)?
+        run: |$cwd:ident, $files:pat, $args:ident: $ty:ty| $body:expr $(,)?
     ) => {
         Tool {
             name: $name,
@@ -88,7 +92,12 @@ macro_rules! tool {
             read_only: $read_only,
             returns: $returns,
             input_schema: $schema,
-            run: |value| invoke(value, |$cwd: &Path, $args: $ty| $body),
+            run: |value, files| {
+                invoke(value, |$cwd: &Path, $args: $ty| {
+                    let $files: &Files = files;
+                    $body
+                })
+            },
             #[cfg(test)]
             fields: tests::field_names::<$ty>,
             #[cfg(test)]
@@ -119,6 +128,59 @@ fn image_output(default: &str) -> Value {
     json!({"type": "string", "description": format!("PNG path relative to cwd, or inline to get the picture in the response. Defaults to {default}.")})
 }
 
+/// One `fdm_paint` op, shared with `mesh_render` `paint`.
+fn paint_op_schema() -> Value {
+    let numbers = |d: &str| json!({"type": "array", "items": {"type": "number"}, "description": d});
+    json!({
+        "type": "object",
+        "description": "One op. A paint op has slot and a selection (everything given must hold); or despeckle; or grow or shrink with slot; or image with palette.",
+        "properties": {
+            "slot": {"type": "integer", "description": "Filament slot to paint, 1-based; 0 erases paint (back to the part's slot)."},
+            "object": {"type": "string", "description": "Object index or name. Defaults to the call's object, else every object."},
+            "z": numbers("[FROM, TO]: a height band in plate mm."),
+            "box": numbers("[X0, Y0, Z0, X1, Y1, Z1] in plate mm."),
+            "facing": {"type": "string", "enum": ["up", "down", "side", "any"], "description": "Only triangles facing this way."},
+            "sphere": numbers("[X, Y, Z, R]: inside a sphere, plate mm."),
+            "ellipsoid": numbers("[X, Y, Z, RX, RY, RZ]: inside an axis-aligned ellipsoid."),
+            "cylinder": numbers("[X0, Y0, Z0, X1, Y1, Z1, R]: within R of the segment (a capsule): straps, limbs, sleeves."),
+            "view": {"type": "string", "enum": ["front", "back", "left", "right", "top", "bottom"], "description": "Select in a view: with polygon or image the shape drawn in it, alone everything the view sees. Front: u = X, v = Z; back: u = -X; left: u = -Y; right: u = Y; top: u = X, v = Y; bottom: u = -X, v = Y."},
+            "polygon": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "[[u, v], ...] in the view: plate mm (front: X and Z), or pixels of a mesh_render picture when frame is given. Even-odd fill; split triangles follow the outline."},
+            "frame": {
+                "type": "object",
+                "description": "The mesh_render picture polygon pixels or image refer to: the frame line its notes print. Pixel (0, 0) is the top-left corner.",
+                "properties": {
+                    "origin": {"type": "array", "items": {"type": "number"}, "description": "[U, V]: view mm of the picture's top-left corner."},
+                    "mm_per_px": {"type": "number", "description": "Millimetres per pixel."}
+                }
+            },
+            "image": {"type": "string", "description": "A PNG label picture in frame's pixels (draw it over a mesh_render picture of the same view, size, and frame). Pixels in a palette colour paint that slot; other pixels are left alone."},
+            "palette": {"type": "object", "additionalProperties": {"type": "integer"}, "description": "For image: colour to slot, for example {\"#c8102e\": 4, \"#1a1a1a\": 2}. Slot 0 erases."},
+            "tolerance": {"type": "integer", "description": "For image: how far (0-255 per channel) a pixel may be from a palette colour. Defaults to 24."},
+            "depth": {"type": "string", "enum": ["visible", "through"], "description": "With view: visible (default) paints only surfaces the view sees, facing it; through paints every depth."},
+            "depth_range": numbers("[FROM, TO] along the view's plate axis (front, back: Y; left, right: X; top, bottom: Z)."),
+            "max_angle": {"type": "number", "description": "With view: the largest angle between a triangle's normal and the direction to the viewer, degrees. Defaults to 89 with depth visible. Use about 50 with four side views so each face is painted from the view it faces."},
+            "shell": {"type": "integer", "description": "One shell of the object (mesh_info lists them with bounds): separate pieces such as eyes or buttons."},
+            "shell_at": numbers("[X, Y, Z]: the shell nearest this point."),
+            "fill": {
+                "type": "object",
+                "description": "Bucket fill from the triangle nearest seed, across edges where the surface bends less than max_angle.",
+                "properties": {
+                    "seed": {"type": "array", "items": {"type": "number"}, "description": "[X, Y, Z] on or near the surface, plate mm."},
+                    "max_angle": {"type": "number", "description": "Degrees between neighbouring triangles' normals. Defaults to 30."},
+                    "seed_angle": {"type": "number", "description": "Degrees between a triangle's normal and the seed triangle's. Defaults to 75, so a fill does not creep round a gently curved, finely meshed surface; 180 turns it off."},
+                    "stop_at_paint": {"type": "boolean", "description": "Stop at triangles of another slot than the seed's. Defaults to true."}
+                }
+            },
+            "only": {"type": "array", "items": {"type": "integer"}, "description": "Paint only over these slots (unpainted surface counts as its part's slot). With no other selection, recolours: {\"slot\": 4, \"only\": [3]}."},
+            "except": {"type": "array", "items": {"type": "integer"}, "description": "Never paint over these slots."},
+            "subdivide": {"type": "number", "description": "Split triangles crossing the region's edge down to this many mm. Defaults to a quarter of the region (0.2 to 2 mm)."},
+            "despeckle": {"type": "number", "description": "Islands of one slot smaller than this many mm² take the slot around them. Takes only object."},
+            "grow": {"type": "number", "description": "With slot: spread that slot over the surface by this many mm (only and except limit what it covers)."},
+            "shrink": {"type": "number", "description": "With slot: pull that slot back by this many mm; the slots around it take its place."}
+        }
+    })
+}
+
 fn registry() -> Vec<Tool> {
     vec![
         tool! {
@@ -127,7 +189,7 @@ fn registry() -> Vec<Tool> {
             read_only: true,
             returns: Returns::Data(data::<Vec<slicecraft_domain::printer::Printer>>),
             input_schema: schema(json!({"format": format_property()}), &[]),
-            run: |cwd, args: printers::ListArgs| printers::list(cwd, &args),
+            run: |cwd, _, args: printers::ListArgs| printers::list(cwd, &args),
         },
         tool! {
             name: "printers_show",
@@ -141,7 +203,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["id"],
             ),
-            run: |cwd, args: printers::ShowArgs| printers::show(cwd, &args),
+            run: |cwd, _, args: printers::ShowArgs| printers::show(cwd, &args),
         },
         tool! {
             name: "mesh_info",
@@ -155,7 +217,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["input"],
             ),
-            run: |cwd, args: mesh::InfoArgs| mesh::info(cwd, &args),
+            run: |cwd, files, args: mesh::InfoArgs| mesh::info(cwd, files, &args),
         },
         tool! {
             name: "mesh_transform",
@@ -170,7 +232,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["input", "output"],
             ),
-            run: |cwd, args: mesh::TransformArgs| mesh::transform(cwd, &args),
+            run: |cwd, files, args: mesh::TransformArgs| mesh::transform(cwd, files, &args),
         },
         tool! {
             name: "mesh_convert",
@@ -187,23 +249,27 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["input", "output"],
             ),
-            run: |cwd, args: mesh::ConvertArgs| mesh::convert(cwd, &args),
+            run: |cwd, files, args: mesh::ConvertArgs| mesh::convert(cwd, files, &args),
         },
         tool! {
             name: "mesh_render",
-            description: "A shaded picture of an STL or 3MF from iso, top, front, or right. A project 3MF is drawn in its filament colours (objects, parts, and paint by slot), so slot assignments can be checked; modifiers and blockers are not drawn. With output inline the PNG comes back in the response.",
+            description: "A shaded picture of an STL or 3MF from iso, top, bottom, front, back, left, or right. A project 3MF is drawn in its filament colours (objects, parts, and paint by slot), so slot assignments can be checked; modifiers and blockers are not drawn. The notes print the frame (mm per pixel and the corner's coordinates), which origin and mm_per_px can fix, and which fdm_paint frame takes for polygons and label pictures in pixels. grid draws labelled millimetre lines; paint previews fdm_paint ops. With output inline the PNG comes back in the response.",
             read_only: false,
             returns: Returns::Picture,
             input_schema: schema(
                 json!({
-                    "input": {"type": "string", "description": "An STL or 3MF file."},
+                    "input": {"type": "string", "description": "An STL or 3MF file; in scripts also a memory project mem:NAME."},
                     "output": image_output("<name>-<view>.png"),
-                    "view": {"type": "string", "enum": ["iso", "top", "front", "right"], "description": "Defaults to iso."},
-                    "size": {"type": "integer", "description": "Square side in pixels, 16 to 4096. Defaults to 512."}
+                    "view": {"type": "string", "enum": ["iso", "top", "bottom", "front", "back", "left", "right"], "description": "Defaults to iso. The six axis views are the ones fdm_paint view takes."},
+                    "size": {"type": "integer", "description": "Square side in pixels, 16 to 4096. Defaults to 512."},
+                    "origin": {"type": "array", "items": {"type": "number"}, "description": "[U, V]: view mm of the picture's top-left corner. With mm_per_px it fixes the frame, so pictures and fdm_paint pixels agree. The notes print the frame used."},
+                    "mm_per_px": {"type": "number", "description": "Millimetres per pixel, with origin."},
+                    "grid": {"type": "number", "description": "Draw lines every this many mm with labels in plate millimetres (axis views), to read coordinates off the picture."},
+                    "paint": {"type": "array", "items": paint_op_schema(), "description": "fdm_paint ops to show as if applied, without writing anything: check a region before painting it."}
                 }),
                 &["input"],
             ),
-            run: |cwd, args: mesh::RenderArgs| mesh::render(cwd, &args),
+            run: |cwd, files, args: mesh::RenderArgs| mesh::render(cwd, files, &args),
         },
         tool! {
             name: "resin_slice",
@@ -223,7 +289,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["input"],
             ),
-            run: |cwd, args: resin::SliceArgs| resin::slice(cwd, &args),
+            run: |cwd, files, args: resin::SliceArgs| resin::slice(cwd, files, &args),
         },
         tool! {
             name: "resin_info",
@@ -238,7 +304,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["input"],
             ),
-            run: |cwd, args: resin::InfoArgs| resin::info(cwd, &args),
+            run: |cwd, _, args: resin::InfoArgs| resin::info(cwd, &args),
         },
         tool! {
             name: "resin_layer",
@@ -255,7 +321,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["input", "index"],
             ),
-            run: |cwd, args: resin::LayerArgs| resin::layer(cwd, &args),
+            run: |cwd, _, args: resin::LayerArgs| resin::layer(cwd, &args),
         },
         tool! {
             name: "resin_preview",
@@ -270,7 +336,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["input"],
             ),
-            run: |cwd, args: resin::PreviewArgs| resin::preview(cwd, &args),
+            run: |cwd, _, args: resin::PreviewArgs| resin::preview(cwd, &args),
         },
         tool! {
             name: "resin_edit",
@@ -288,7 +354,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["input", "output"],
             ),
-            run: |cwd, args: resin::EditArgs| resin::edit(cwd, &args),
+            run: |cwd, _, args: resin::EditArgs| resin::edit(cwd, &args),
         },
         tool! {
             name: "resin_settings",
@@ -302,7 +368,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &[],
             ),
-            run: |cwd, args: resin::SettingsArgs| resin::settings_list(cwd, &args),
+            run: |cwd, _, args: resin::SettingsArgs| resin::settings_list(cwd, &args),
         },
         tool! {
             name: "fdm_project",
@@ -345,7 +411,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["output"],
             ),
-            run: |cwd, args: fdm::ProjectArgs| fdm::project(cwd, &args),
+            run: |cwd, files, args: fdm::ProjectArgs| fdm::project(cwd, files, &args),
         },
         tool! {
             name: "fdm_settings",
@@ -354,8 +420,8 @@ fn registry() -> Vec<Tool> {
             returns: Returns::Data(data::<fdm::ProjectReport>),
             input_schema: schema(
                 json!({
-                    "input": {"type": "string", "description": "A .3mf project."},
-                    "output": {"type": "string", "description": "The new .3mf."},
+                    "input": {"type": "string", "description": "A .3mf project; in scripts also mem:NAME."},
+                    "output": {"type": "string", "description": "The new .3mf; in scripts also mem:NAME, which may be the input."},
                     "template": {"type": "string", "description": "A project 3MF saved by the slicer whose settings to use."},
                     "nozzle": {"type": "number", "description": "Nozzle diameter, mm, for stock presets."},
                     "process": {"type": "string", "description": "A process preset name for stock presets."},
@@ -366,7 +432,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["input", "output"],
             ),
-            run: |cwd, args: fdm::SettingsArgs| fdm::settings_cmd(cwd, &args),
+            run: |cwd, files, args: fdm::SettingsArgs| fdm::settings_cmd(cwd, files, &args),
         },
         tool! {
             name: "fdm_info",
@@ -375,13 +441,13 @@ fn registry() -> Vec<Tool> {
             returns: Returns::Data(data::<fdm::ProjectReport>),
             input_schema: schema(
                 json!({
-                    "input": {"type": "string", "description": "A .3mf project."},
+                    "input": {"type": "string", "description": "A .3mf project; in scripts also mem:NAME."},
                     "diff": {"type": "string", "description": "Another .3mf project to compare settings with."},
                     "format": format_property()
                 }),
                 &["input"],
             ),
-            run: |cwd, args: fdm::InfoArgs| fdm::info(cwd, &args),
+            run: |cwd, files, args: fdm::InfoArgs| fdm::info(cwd, files, &args),
         },
         tool! {
             name: "fdm_edit",
@@ -390,8 +456,8 @@ fn registry() -> Vec<Tool> {
             returns: Returns::Data(data::<fdm::ProjectReport>),
             input_schema: schema(
                 json!({
-                    "input": {"type": "string", "description": "A .3mf project."},
-                    "output": {"type": "string", "description": "The new .3mf."},
+                    "input": {"type": "string", "description": "A .3mf project; in scripts also mem:NAME."},
+                    "output": {"type": "string", "description": "The new .3mf; in scripts also mem:NAME, which may be the input."},
                     "rename": {"type": "array", "items": {"type": "string"}, "description": "TARGET=NAME, for example [\"0=Lid\", \"Lid/1=White labels\"]."},
                     "type": {"type": "array", "items": {"type": "string"}, "description": "OBJECT/PART=TYPE with TYPE normal, modifier, support_blocker, support_enforcer, or negative."},
                     "set": {"type": "array", "items": {"type": "string"}, "description": "TARGET:KEY=VALUE with a slicer setting key, for example [\"Lid:ironing_type=top\", \"Bottom:enable_support=1\"]. An empty value removes the override."},
@@ -402,7 +468,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["input", "output"],
             ),
-            run: |cwd, args: fdm::EditArgs| fdm::edit(cwd, &args),
+            run: |cwd, files, args: fdm::EditArgs| fdm::edit(cwd, files, &args),
         },
         tool! {
             name: "fdm_assign",
@@ -411,33 +477,49 @@ fn registry() -> Vec<Tool> {
             returns: Returns::Text,
             input_schema: schema(
                 json!({
-                    "input": {"type": "string", "description": "A .3mf project."},
-                    "output": {"type": "string", "description": "The new .3mf."},
+                    "input": {"type": "string", "description": "A .3mf project; in scripts also mem:NAME."},
+                    "output": {"type": "string", "description": "The new .3mf; in scripts also mem:NAME, which may be the input."},
                     "assign": {"type": "array", "items": {"type": "string"}, "description": "OBJECT=SLOT or OBJECT/PART=SLOT, by index from fdm_info or by name, for example [\"0=2\", \"Body/Logo=3\"]."}
                 }),
                 &["input", "output", "assign"],
             ),
-            run: |cwd, args: fdm::AssignArgs| fdm::assign(cwd, &args),
+            run: |cwd, files, args: fdm::AssignArgs| fdm::assign(cwd, files, &args),
         },
         tool! {
             name: "fdm_paint",
-            description: "Paint triangles of a project 3MF with a filament slot by height band or box, as the slicer's colour painting does, and write a new file. Use it for colour bands, a coloured top, or a region.",
+            description: "Paint a project 3MF's triangles with filament slots, as the slicer's colour painting does, and write a new file. ops is a list applied in order (later over earlier) in one read and one write: height bands, boxes, spheres, capsules, polygons drawn in a front/back/left/right/top/bottom view painting only what that view sees, label pictures (a PNG over a mesh_render frame, colour to slot), shells, bucket fills, recolouring (only, except), erasing (slot 0), and clean-up (despeckle, grow, shrink). Triangles crossing a region's edge are split in the paint code along it, also over earlier paint. slot with z, box, or facing is one op without ops. In scripts input and output may be a memory project mem:NAME, and the same one.",
             read_only: false,
             returns: Returns::Data(data::<slicecraft_application::fdm::PaintReport>),
             input_schema: schema(
                 json!({
-                    "input": {"type": "string", "description": "A .3mf project."},
-                    "output": {"type": "string", "description": "The new .3mf."},
-                    "object": {"type": "string", "description": "Object index or name. Defaults to every object."},
-                    "slot": {"type": "integer", "description": "Filament slot, 1-based."},
+                    "input": {"type": "string", "description": "A .3mf project; in scripts also a memory project mem:NAME."},
+                    "output": {"type": "string", "description": "The new .3mf; in scripts also mem:NAME, which may be the input."},
+                    "object": {"type": "string", "description": "Object index or name for ops that do not name one. Defaults to every object."},
+                    "slot": {"type": "integer", "description": "Filament slot, 1-based, for the one op z, box, and facing describe."},
                     "z": {"type": "string", "description": "Height band FROM-TO in plate millimetres, for example 10-12. Triangles inside are painted whole; triangles crossing it are split along it."},
                     "box": {"type": "string", "description": "X0,Y0,Z0,X1,Y1,Z1 in plate millimetres."},
                     "facing": {"type": "string", "enum": ["up", "down", "side", "any"], "description": "Only triangles facing this way. Defaults to any."},
-                    "subdivide": {"type": "number", "description": "How finely triangles crossing the region edge are split in the paint code, mm. Defaults to a quarter of the band or box (0.2 to 2 mm)."}
+                    "subdivide": {"type": "number", "description": "How finely triangles crossing the region edge are split in the paint code, mm. Defaults to a quarter of the band or box (0.2 to 2 mm)."},
+                    "ops": {"type": "array", "items": paint_op_schema(), "description": "Ops in order, later over earlier, for example [{\"slot\": 4, \"view\": \"front\", \"polygon\": [[92,118],[118,146],[150,131]]}, {\"slot\": 2, \"shell\": 3}, {\"despeckle\": 2}]."}
                 }),
-                &["input", "output", "slot"],
+                &["input", "output"],
             ),
-            run: |cwd, args: fdm::PaintArgs| fdm::paint(cwd, &args),
+            run: |cwd, files, args: fdm::PaintArgs| fdm::paint(cwd, files, &args),
+        },
+        tool! {
+            name: "fdm_save",
+            description: "Write a project to a file: in scripts a memory project mem:NAME (plate pictures, slicer metadata, compression), or copy any project 3MF. compression fast writes several times faster and about twice as big.",
+            read_only: false,
+            returns: Returns::Text,
+            input_schema: schema(
+                json!({
+                    "input": {"type": "string", "description": "A project: in scripts mem:NAME, or a .3mf file."},
+                    "output": {"type": "string", "description": "The .3mf (or .stl) file to write."},
+                    "compression": {"type": "string", "enum": ["normal", "fast", "stored"], "description": "normal (default): the size slicers write; fast: about twice the size, several times quicker; stored: none."}
+                }),
+                &["input", "output"],
+            ),
+            run: |cwd, files, args: fdm::SaveArgs| fdm::save(cwd, files, &args),
         },
         tool! {
             name: "fdm_slice",
@@ -446,7 +528,7 @@ fn registry() -> Vec<Tool> {
             returns: Returns::Data(data::<fdm::SliceReport>),
             input_schema: schema(
                 json!({
-                    "input": {"type": "string", "description": "A .3mf project with slicer settings."},
+                    "input": {"type": "string", "description": "A .3mf project with slicer settings; in scripts also mem:NAME (then output is required)."},
                     "output": {"type": "string", "description": "The G-code file. Defaults to the project's name with .gcode."},
                     "timeout": {"type": "integer", "description": "Seconds before the slicer is stopped. Defaults to 600."},
                     "thumbnail": {"type": "boolean", "description": "Add the thumbnail the printer shows. Defaults to true."},
@@ -454,7 +536,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["input"],
             ),
-            run: |cwd, args: fdm::SliceArgs| fdm::slice(cwd, &args),
+            run: |cwd, files, args: fdm::SliceArgs| fdm::slice(cwd, files, &args),
         },
         tool! {
             name: "fdm_thumbnail",
@@ -469,7 +551,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["gcode", "model"],
             ),
-            run: |cwd, args: fdm::ThumbnailArgs| fdm::thumbnail(cwd, &args),
+            run: |cwd, files, args: fdm::ThumbnailArgs| fdm::thumbnail(cwd, files, &args),
         },
         tool! {
             name: "script_run",
@@ -487,7 +569,9 @@ fn registry() -> Vec<Tool> {
                 }),
                 &[],
             ),
-            run: |cwd, args: script::RunArgs| script::run(cwd, &args, output::Frontend::Mcp),
+            run: |cwd, files, args: script::RunArgs| {
+                script::run(cwd, &args, output::Frontend::Mcp, files.progress())
+            },
         },
         tool! {
             name: "script_list",
@@ -495,7 +579,7 @@ fn registry() -> Vec<Tool> {
             read_only: true,
             returns: Returns::Data(data::<Vec<script::ScriptEntry>>),
             input_schema: schema(json!({"format": format_property()}), &[]),
-            run: |cwd, args: script::ListArgs| script::list(cwd, &args),
+            run: |cwd, _, args: script::ListArgs| script::list(cwd, &args),
         },
         tool! {
             name: "script_api",
@@ -506,7 +590,7 @@ fn registry() -> Vec<Tool> {
                 json!({"object": {"type": "string", "description": "An entry from the index, or a tool name."}}),
                 &[],
             ),
-            run: |cwd, args: script::ApiArgs| script::api(cwd, &args),
+            run: |cwd, _, args: script::ApiArgs| script::api(cwd, &args),
         },
         tool! {
             name: "script_reference",
@@ -521,7 +605,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &[],
             ),
-            run: |cwd, args: script::ReferenceArgs| script::reference(cwd, &args),
+            run: |cwd, _, args: script::ReferenceArgs| script::reference(cwd, &args),
         },
         tool! {
             name: "skills_install",
@@ -532,7 +616,7 @@ fn registry() -> Vec<Tool> {
                 json!({"directory": {"type": "string", "description": "Target directory. Defaults to .claude/skills."}}),
                 &[],
             ),
-            run: |cwd, args: skills::InstallArgs| skills::install(cwd, &args),
+            run: |cwd, _, args: skills::InstallArgs| skills::install(cwd, &args),
         },
     ]
 }
@@ -728,9 +812,12 @@ mod tests {
     #[test]
     fn cwd_must_be_absolute() {
         let tool = tools().iter().find(|t| t.name == "printers_list").unwrap();
-        assert_eq!((tool.run)(&json!({"cwd": "relative"})).code, 2);
-        assert_eq!((tool.run)(&json!({})).code, 2);
-        let ok = (tool.run)(&json!({"cwd": std::env::temp_dir()}));
+        assert_eq!(
+            (tool.run)(&json!({"cwd": "relative"}), &super::Files::DISK).code,
+            2
+        );
+        assert_eq!((tool.run)(&json!({}), &super::Files::DISK).code, 2);
+        let ok = (tool.run)(&json!({"cwd": std::env::temp_dir()}), &super::Files::DISK);
         assert_eq!(ok.code, 0);
     }
 }

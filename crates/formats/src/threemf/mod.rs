@@ -4,7 +4,9 @@
 //! Reading keeps every entry it does not understand (thumbnails, slicer
 //! configs, G-code), so a project read and written back loses nothing.
 
+mod numbers;
 mod read;
+mod scan;
 mod write;
 mod xml;
 
@@ -18,7 +20,7 @@ pub fn xml_attr(
 ) -> anyhow::Result<Option<String>> {
     Ok(xml::attr(e, name)?.map(|v| v.into_owned()))
 }
-pub use write::{assign_ids, object_path, write, Layout};
+pub use write::{assign_ids, object_path, write, write_with, Compression, Layout};
 
 use slicecraft_domain::scene::Scene;
 

@@ -1,16 +1,16 @@
 //! Writing a [`Package`] as a 3MF.
 
 use std::io::{Seek, Write};
+use std::ops::Range;
 
 use anyhow::{Context, Result};
 use slicecraft_domain::geometry::Transform;
-use slicecraft_domain::mesh::Mesh;
-use slicecraft_domain::scene::{Part, Scene};
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
+use slicecraft_domain::scene::{Painted, Part, Scene};
 
+use super::numbers::{push_f32, push_u32};
 use super::xml::escape;
 use super::{ObjectIds, Package, CORE_NS, MODEL_PATH, MODEL_REL, PRODUCTION_NS, THUMBNAIL_REL};
+use crate::zip_out::{deflate, Method, ZipOut};
 
 /// Where meshes go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,58 +45,97 @@ pub fn object_path(index: usize) -> String {
     format!("3D/Objects/object_{}.model", index + 1)
 }
 
+/// How hard [`write_with`] compresses. Pictures are always stored as they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Compression {
+    /// Deflate level 5: on mesh XML as small as level 6, the slicers' level
+    /// (0.1 % larger), in 60 % of the time.
+    #[default]
+    Normal,
+    /// Deflate level 1: about twice the size, written several times faster.
+    Fast,
+    /// No compression.
+    Stored,
+}
+
+impl Compression {
+    fn method(self) -> Method {
+        match self {
+            Compression::Normal => Method::Deflate(5),
+            Compression::Fast => Method::Deflate(1),
+            Compression::Stored => Method::Stored,
+        }
+    }
+}
+
+/// Vertices or triangles per piece of a mesh entry formatted and compressed
+/// on its own: about 3 MB of XML.
+const CHUNK_ITEMS: usize = 1 << 16;
+
+/// Write `package` as a 3MF with [`Compression::Normal`].
 pub fn write<W: Write + Seek>(package: &Package, layout: Layout, out: W) -> Result<()> {
-    let mut zip = ZipWriter::new(out);
-    let [y, mo, d, h, mi, sec] = crate::bytes::now_utc();
-    let now = zip::DateTime::from_date_and_time(
-        y as u16, mo as u8, d as u8, h as u8, mi as u8, sec as u8,
-    )
-    .unwrap_or_default();
-    let deflate = SimpleFileOptions::default()
-        .last_modified_time(now)
-        .compression_method(CompressionMethod::Deflated)
-        .compression_level(Some(6))
-        .large_file(false);
+    write_with(package, layout, out, Compression::Normal)
+}
+
+/// Write `package` as a 3MF. Mesh entries are formatted and compressed in
+/// pieces on every core.
+pub fn write_with<W: Write + Seek>(
+    package: &Package,
+    layout: Layout,
+    out: W,
+    compression: Compression,
+) -> Result<()> {
+    write_chunked(package, layout, out, compression, CHUNK_ITEMS)
+}
+
+pub(super) fn write_chunked<W: Write + Seek>(
+    package: &Package,
+    layout: Layout,
+    out: W,
+    compression: Compression,
+    chunk_items: usize,
+) -> Result<()> {
+    let mut zip = ZipOut::new(out, crate::bytes::now_utc());
+    let method = compression.method();
     let scene = &package.scene;
     let ids = assign_ids(scene);
 
-    zip.start_file("[Content_Types].xml", deflate)?;
-    zip.write_all(content_types(package).as_bytes())?;
-    zip.start_file("_rels/.rels", deflate)?;
-    zip.write_all(root_rels(package).as_bytes())?;
+    zip.add(
+        "[Content_Types].xml",
+        content_types(package).as_bytes(),
+        method,
+    )?;
+    zip.add("_rels/.rels", root_rels(package).as_bytes(), method)?;
 
     if layout == Layout::Split {
         let mut rels = String::from(RELS_HEAD);
         for (i, object) in scene.objects.iter().enumerate() {
             let path = object_path(i);
-            zip.start_file(&path, deflate)?;
-            let mut w = std::io::BufWriter::with_capacity(1 << 20, &mut zip);
-            write!(
-                w,
+            let mut pieces = vec![Piece::Text(format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"{CORE_NS}\" xmlns:p=\"{PRODUCTION_NS}\" requiredextensions=\"p\">\n <resources>\n"
-            )?;
+            ).into_bytes())];
             for (k, (part, id)) in object.parts.iter().zip(&ids[i].parts).enumerate() {
                 let uuid = format!(
                     " p:UUID=\"{:08x}-81cb-4c03-9d28-80fed5dfa1dc\"",
                     k as u32 + ((i as u32 + 1) << 16)
                 );
-                write_mesh_object(&mut w, *id, part, &uuid)?;
+                mesh_object(&mut pieces, *id, part, &uuid);
             }
-            w.write_all(b" </resources>\n <build/>\n</model>\n")?;
-            w.flush()?;
-            drop(w);
+            pieces.push(Piece::Text(
+                b" </resources>\n <build/>\n</model>\n".to_vec(),
+            ));
+            write_entry(&mut zip, &path, pieces, method, chunk_items)?;
             rels.push_str(&format!(
                 " <Relationship Target=\"/{path}\" Id=\"rel-{}\" Type=\"{MODEL_REL}\"/>\n",
                 i + 1
             ));
         }
         rels.push_str("</Relationships>\n");
-        zip.start_file("3D/_rels/3dmodel.model.rels", deflate)?;
-        zip.write_all(rels.as_bytes())?;
+        zip.add("3D/_rels/3dmodel.model.rels", rels.as_bytes(), method)?;
     }
 
-    zip.start_file(MODEL_PATH, deflate)?;
-    let mut w = std::io::BufWriter::with_capacity(1 << 20, &mut zip);
+    let mut pieces = Vec::new();
+    let mut w = Vec::new();
     let production = if layout == Layout::Split {
         format!(" xmlns:BambuStudio=\"http://schemas.bambulab.com/package/2021\" xmlns:p=\"{PRODUCTION_NS}\" requiredextensions=\"p\"")
     } else {
@@ -114,11 +153,12 @@ pub fn write<W: Write + Seek>(package: &Package, layout: Layout, out: W) -> Resu
             escape(value)
         )?;
     }
-    w.write_all(b" <resources>\n")?;
+    w.extend_from_slice(b" <resources>\n");
     for (i, object) in scene.objects.iter().enumerate() {
         if layout == Layout::Single {
             for (part, id) in object.parts.iter().zip(&ids[i].parts) {
-                write_mesh_object(&mut w, *id, part, "")?;
+                pieces.push(Piece::Text(std::mem::take(&mut w)));
+                mesh_object(&mut pieces, *id, part, "");
             }
         }
         let uuid = match layout {
@@ -146,13 +186,13 @@ pub fn write<W: Write + Seek>(package: &Package, layout: Layout, out: W) -> Resu
                 transform_attr(&part.transform)
             )?;
         }
-        w.write_all(b"   </components>\n  </object>\n")?;
+        w.extend_from_slice(b"   </components>\n  </object>\n");
     }
     match layout {
-        Layout::Split => w.write_all(
+        Layout::Split => w.extend_from_slice(
             b" </resources>\n <build p:UUID=\"2c7c17d8-22b5-4d84-8835-1976022ea369\">\n",
-        )?,
-        Layout::Single => w.write_all(b" </resources>\n <build>\n")?,
+        ),
+        Layout::Single => w.extend_from_slice(b" </resources>\n <build>\n"),
     }
     for (i, object) in scene.objects.iter().enumerate() {
         let uuid = match layout {
@@ -170,21 +210,18 @@ pub fn write<W: Write + Seek>(package: &Package, layout: Layout, out: W) -> Resu
             u8::from(!object.unprintable)
         )?;
     }
-    w.write_all(b" </build>\n</model>\n")?;
-    w.flush()?;
-    drop(w);
+    w.extend_from_slice(b" </build>\n</model>\n");
+    pieces.push(Piece::Text(w));
+    write_entry(&mut zip, MODEL_PATH, pieces, method, chunk_items)?;
 
     for (name, bytes) in &package.attachments {
-        let options = if name.ends_with(".png") || name.ends_with(".jpg") {
-            SimpleFileOptions::default()
-                .last_modified_time(now)
-                .compression_method(CompressionMethod::Stored)
+        let method = if name.ends_with(".png") || name.ends_with(".jpg") {
+            Method::Stored
         } else {
-            deflate
+            method
         };
-        zip.start_file(name, options)
+        zip.add(name, bytes, method)
             .with_context(|| format!("cannot add {name}"))?;
-        zip.write_all(bytes)?;
     }
     zip.finish()?;
     Ok(())
@@ -198,54 +235,213 @@ fn transform_attr(t: &Transform) -> String {
     }
 }
 
-fn write_mesh_object(w: &mut impl Write, id: u32, part: &Part, uuid: &str) -> Result<()> {
-    writeln!(
-        w,
-        "  <object id=\"{id}\"{uuid} name=\"{}\" type=\"model\">\n   <mesh>\n    <vertices>",
-        escape(&part.name)
-    )?;
-    let Mesh {
-        vertices,
-        triangles,
-    } = &part.mesh;
-    for v in vertices {
-        writeln!(
-            w,
-            "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>",
-            v[0], v[1], v[2]
-        )?;
+/// A stretch of a mesh entry's text: written already, or to format.
+enum Piece<'a> {
+    Text(Vec<u8>),
+    Vertices(&'a [[f32; 3]]),
+    Triangles(&'a Part, Range<usize>),
+}
+
+impl Piece<'_> {
+    fn items(&self) -> usize {
+        match self {
+            Piece::Text(_) => 0,
+            Piece::Vertices(v) => v.len(),
+            Piece::Triangles(_, r) => r.len(),
+        }
     }
-    w.write_all(b"    </vertices>\n    <triangles>\n")?;
-    let mut paint = part.paint.iter().peekable();
+
+    /// The most bytes of text it can make.
+    fn bound(&self) -> u64 {
+        // `-0.000…01` is the longest f32 `{}` writes: 48 characters.
+        const VERTEX: u64 = 32 + 3 * 48;
+        const TRIANGLE: u64 = 40 + 3 * 10;
+        // `&` escapes to `&amp;`, so an escaped code is at most five times longer.
+        let painted = |l: &Painted, name: &str| {
+            l.iter()
+                .map(|(_, c)| 4 + name.len() as u64 + 5 * c.len() as u64)
+                .sum::<u64>()
+        };
+        match self {
+            Piece::Text(t) => t.len() as u64,
+            Piece::Vertices(v) => v.len() as u64 * VERTEX,
+            Piece::Triangles(part, r) => {
+                r.len() as u64 * TRIANGLE
+                    + painted(&part.paint, "paint_color")
+                    + part
+                        .other_paint
+                        .iter()
+                        .map(|(name, l)| painted(l, name))
+                        .sum::<u64>()
+            }
+        }
+    }
+
+    fn format(&self, out: &mut Vec<u8>) {
+        match self {
+            Piece::Text(t) => out.extend_from_slice(t),
+            Piece::Vertices(v) => format_vertices(out, v),
+            Piece::Triangles(part, r) => format_triangles(out, part, r.clone()),
+        }
+    }
+}
+
+/// One mesh `<object>`: its head, vertices, and triangles.
+fn mesh_object<'a>(pieces: &mut Vec<Piece<'a>>, id: u32, part: &'a Part, uuid: &str) {
+    pieces.push(Piece::Text(
+        format!(
+            "  <object id=\"{id}\"{uuid} name=\"{}\" type=\"model\">\n   <mesh>\n    <vertices>\n",
+            escape(&part.name)
+        )
+        .into_bytes(),
+    ));
+    pieces.push(Piece::Vertices(&part.mesh.vertices));
+    pieces.push(Piece::Text(b"    </vertices>\n    <triangles>\n".to_vec()));
+    pieces.push(Piece::Triangles(part, 0..part.mesh.triangles.len()));
+    pieces.push(Piece::Text(
+        b"    </triangles>\n   </mesh>\n  </object>\n".to_vec(),
+    ));
+}
+
+/// Write an entry made of `pieces`: cut into jobs of about `chunk_items`
+/// vertices or triangles, each formatted and compressed on a worker, and
+/// joined in order.
+fn write_entry<W: Write + Seek>(
+    zip: &mut ZipOut<W>,
+    name: &str,
+    pieces: Vec<Piece<'_>>,
+    method: Method,
+    chunk_items: usize,
+) -> Result<()> {
+    let chunk_items = chunk_items.max(1);
+    let text_bound: u64 = pieces.iter().map(Piece::bound).sum();
+    let mut jobs: Vec<Vec<Piece<'_>>> = vec![Vec::new()];
+    let mut items = 0;
+    for mut piece in pieces {
+        loop {
+            if items >= chunk_items {
+                jobs.push(Vec::new());
+                items = 0;
+            }
+            let room = chunk_items - items;
+            let job = jobs.last_mut().expect("never empty");
+            if piece.items() <= room {
+                items += piece.items();
+                job.push(piece);
+                break;
+            }
+            let (head, tail) = match piece {
+                Piece::Vertices(v) => (Piece::Vertices(&v[..room]), Piece::Vertices(&v[room..])),
+                Piece::Triangles(part, r) => (
+                    Piece::Triangles(part, r.start..r.start + room),
+                    Piece::Triangles(part, r.start + room..r.end),
+                ),
+                Piece::Text(_) => unreachable!("text has no items"),
+            };
+            job.push(head);
+            items = chunk_items;
+            piece = tail;
+        }
+    }
+    let count = jobs.len();
+    // Deflate adds at most a few bytes per stored block and per flush.
+    let bound = text_bound + text_bound / 64 + 64 * count as u64 + 1024;
+    zip.begin(name, method, bound)?;
+    let threads = if count > 1 {
+        crate::parallel::threads()
+    } else {
+        1
+    };
+    let mut jobs = jobs.into_iter().enumerate();
+    let mut crc = crc32fast::Hasher::new();
+    let mut size = 0u64;
+    crate::parallel::ordered(
+        threads,
+        || Ok(jobs.next()),
+        |(index, job): (usize, Vec<Piece<'_>>)| -> Result<(Vec<u8>, crc32fast::Hasher, usize)> {
+            let bound: u64 = job.iter().map(Piece::bound).sum();
+            let mut text = Vec::with_capacity((bound as usize).min(64 << 20) / 2);
+            for piece in &job {
+                piece.format(&mut text);
+            }
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(&text);
+            let len = text.len();
+            let data = match method {
+                Method::Stored => text,
+                Method::Deflate(level) => deflate(&text, level, index + 1 == count)?,
+            };
+            Ok((data, crc, len))
+        },
+        |(data, piece_crc, len)| {
+            zip.data(&data)?;
+            crc.combine(&piece_crc);
+            size += len as u64;
+            Ok(())
+        },
+    )?;
+    zip.end(crc.finalize(), size)
+}
+
+fn format_vertices(out: &mut Vec<u8>, vertices: &[[f32; 3]]) {
+    for v in vertices {
+        out.extend_from_slice(b"     <vertex x=\"");
+        push_f32(out, v[0]);
+        out.extend_from_slice(b"\" y=\"");
+        push_f32(out, v[1]);
+        out.extend_from_slice(b"\" z=\"");
+        push_f32(out, v[2]);
+        out.extend_from_slice(b"\"/>\n");
+    }
+}
+
+/// Triangles `range` of `part` with their paint. Paint lists are in
+/// triangle order, so each starts where its first triangle in range is.
+fn format_triangles(out: &mut Vec<u8>, part: &Part, range: Range<usize>) {
+    let triangles = &part.mesh.triangles[range.clone()];
+    fn from(
+        l: &Painted,
+        first: usize,
+    ) -> std::iter::Peekable<std::slice::Iter<'_, (u32, Box<str>)>> {
+        let start = l.partition_point(|(i, _)| (*i as usize) < first);
+        l[start..].iter().peekable()
+    }
+    let mut paint = from(&part.paint, range.start);
     let mut others: Vec<_> = part
         .other_paint
         .iter()
-        .map(|(_, l)| l.iter().peekable())
+        .map(|(_, l)| from(l, range.start))
         .collect();
-    for (t, tri) in triangles.iter().enumerate() {
-        write!(
-            w,
-            "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"",
-            tri[0], tri[1], tri[2]
-        )?;
+    for (tri, t) in triangles.iter().zip(range.clone()) {
+        out.extend_from_slice(b"     <triangle v1=\"");
+        push_u32(out, tri[0]);
+        out.extend_from_slice(b"\" v2=\"");
+        push_u32(out, tri[1]);
+        out.extend_from_slice(b"\" v3=\"");
+        push_u32(out, tri[2]);
+        out.push(b'"');
         while paint.peek().is_some_and(|(i, _)| (*i as usize) < t) {
             paint.next();
         }
         if let Some((_, code)) = paint.next_if(|(i, _)| *i as usize == t) {
-            write!(w, " paint_color=\"{}\"", escape(code))?;
+            out.extend_from_slice(b" paint_color=\"");
+            out.extend_from_slice(escape(code).as_bytes());
+            out.push(b'"');
         }
         for ((name, _), at) in part.other_paint.iter().zip(others.iter_mut()) {
             while at.peek().is_some_and(|(i, _)| (*i as usize) < t) {
                 at.next();
             }
             if let Some((_, code)) = at.next_if(|(i, _)| *i as usize == t) {
-                write!(w, " {name}=\"{}\"", escape(code))?;
+                out.push(b' ');
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(b"=\"");
+                out.extend_from_slice(escape(code).as_bytes());
+                out.push(b'"');
             }
         }
-        w.write_all(b"/>\n")?;
+        out.extend_from_slice(b"/>\n");
     }
-    w.write_all(b"    </triangles>\n   </mesh>\n  </object>\n")?;
-    Ok(())
 }
 
 const RELS_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n";

@@ -324,7 +324,7 @@ mod tests {
         let mut o = Object::from_mesh("Spod", Mesh::cuboid([0.0; 3], [10.0; 3]));
         o.parts.push(Part {
             name: "logo".into(),
-            mesh: Mesh::cuboid([0.0; 3], [1.0; 3]),
+            mesh: Mesh::cuboid([0.0; 3], [1.0; 3]).into(),
             ..Part::default()
         });
         o.transform = Transform::translation([100.0, 50.0, 0.0]);
@@ -379,13 +379,13 @@ mod tests {
         // The object's mesh came from a file at 0..10 and was arranged to X 100, Y 50.
         let part = || Part {
             name: "inlay".into(),
-            mesh: Mesh::cuboid([2.0, 2.0, 9.0], [4.0, 4.0, 10.0]),
+            mesh: Mesh::cuboid([2.0, 2.0, 9.0], [4.0, 4.0, 10.0]).into(),
             ..Part::default()
         };
         let mut s = scene();
         add_parts(&mut s, 0, vec![part()], Frame::Object).unwrap();
         let o = &s.objects[0];
-        let mut m = o.parts[2].mesh.clone();
+        let mut m = Mesh::clone(&o.parts[2].mesh);
         m.transform(&o.parts[2].transform.then(&o.transform));
         let b = m.bounds();
         assert!(
@@ -396,7 +396,7 @@ mod tests {
         let mut s = scene();
         add_parts(&mut s, 0, vec![part()], Frame::Plate).unwrap();
         let o = &s.objects[0];
-        let mut m = o.parts[2].mesh.clone();
+        let mut m = Mesh::clone(&o.parts[2].mesh);
         m.transform(&o.parts[2].transform.then(&o.transform));
         assert!((m.bounds().min[0] - 2.0).abs() < 1e-6);
     }

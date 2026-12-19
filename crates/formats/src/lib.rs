@@ -10,6 +10,8 @@
 pub mod bytes;
 pub mod mesh_file;
 pub mod orca;
+mod parallel;
 pub mod resin;
 pub mod stl;
 pub mod threemf;
+mod zip_out;

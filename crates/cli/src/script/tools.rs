@@ -5,6 +5,7 @@
 use rhai::{Dynamic, EvalAltResult, Map, NativeCallContext, Position};
 use serde_json::Value;
 
+use crate::commands::files::Files;
 use crate::commands::output::{Outcome, Product};
 use crate::commands::Tool;
 
@@ -60,7 +61,17 @@ fn call(
         object.insert("format".into(), "json".into());
     }
     object.insert("cwd".into(), session.cwd().display().to_string().into());
-    let outcome = (tool.run)(&Value::Object(object));
+    let files = Files::with_memory(&session.memory).with_progress(session.progress.clone());
+    let outcome = (tool.run)(&Value::Object(object), &files);
+    let calls = session.calls.get() + 1;
+    session.calls.set(calls);
+    if let Some(progress) = &session.progress {
+        progress(&format!(
+            "call {calls}: {} {}",
+            tool.name,
+            if outcome.code == 0 { "done" } else { "failed" }
+        ));
+    }
     if outcome.code != 0 {
         return Err(tool_error(tool, &outcome, position));
     }

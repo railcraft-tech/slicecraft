@@ -6,14 +6,14 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde::Deserialize;
 use slicecraft_application::mesh::{self, Step};
-use slicecraft_application::ports::MeshFiles;
-use slicecraft_application::ports::PreviewRenderer;
 use slicecraft_domain::units::{parse_mm, parse_vec3};
-use slicecraft_formats::mesh_file::MeshFileStore;
-use slicecraft_render::{preview_png, SoftwareRenderer, View};
+use slicecraft_domain::view::ViewFrame;
+use slicecraft_render::{draw_grid, preview_png, SoftwareRenderer, View};
 
 use super::args::OutputFormat;
-use super::output::{place, written, MediaType, Outcome, Target};
+use super::fdm::PaintOp;
+use super::files::{Compression, Files};
+use super::output::{place, MediaType, Outcome, Target};
 
 #[derive(Debug, Clone, Args, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,17 +63,34 @@ pub struct ConvertArgs {
 #[derive(Debug, Clone, Args, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderArgs {
-    /// An STL or 3MF file.
+    /// An STL or 3MF file (in scripts, also mem:NAME).
     pub input: PathBuf,
     /// PNG file. inline returns the picture in the response. Defaults to <name>-<view>.png.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
-    /// iso, top, front, or right. Defaults to iso.
+    /// iso, top, bottom, front, back, left, or right. Defaults to iso.
     #[arg(long)]
     pub view: Option<String>,
     /// Square picture side in pixels. Defaults to 512.
     #[arg(long)]
     pub size: Option<u32>,
+    /// View coordinates U,V (mm) of the picture's top-left corner; with mm_per_px, fixes the frame.
+    #[arg(long, value_delimiter = ',', num_args = 2)]
+    pub origin: Option<Vec<f64>>,
+    /// Millimetres per pixel; with origin, fixes the frame.
+    #[arg(long)]
+    pub mm_per_px: Option<f64>,
+    /// Draw a millimetre grid with labels every this many mm.
+    #[arg(long)]
+    pub grid: Option<f64>,
+    /// fdm_paint ops to show as if applied, without changing the input (JSON objects).
+    #[arg(long = "paint", value_name = "JSON", value_parser = parse_paint_op)]
+    #[serde(default)]
+    pub paint: Vec<PaintOp>,
+}
+
+fn parse_paint_op(text: &str) -> Result<PaintOp, String> {
+    serde_json::from_str(text).map_err(|e| format!("paint op JSON: {e}"))
 }
 
 pub fn parse_step(text: &str) -> Result<Step> {
@@ -126,9 +143,9 @@ pub fn parse_step(text: &str) -> Result<Step> {
     })
 }
 
-pub fn info(cwd: &Path, args: &InfoArgs) -> Outcome {
+pub fn info(cwd: &Path, files: &Files, args: &InfoArgs) -> Outcome {
     Outcome::from_result((|| {
-        let scene = MeshFileStore.read(&place(cwd, &args.input))?;
+        let scene = files.scene(cwd, &args.input)?;
         let report = mesh::report(&scene);
         Outcome::report(&report, args.format.is_json(), || {
             mesh::report_text(&report)
@@ -136,13 +153,9 @@ pub fn info(cwd: &Path, args: &InfoArgs) -> Outcome {
     })())
 }
 
-pub fn transform(cwd: &Path, args: &TransformArgs) -> Outcome {
+pub fn transform(cwd: &Path, files: &Files, args: &TransformArgs) -> Outcome {
     Outcome::from_result((|| {
-        use slicecraft_formats::mesh_file::{self, MeshFormat};
-        let input = place(cwd, &args.input);
-        let output = place(cwd, &args.output);
-        super::output::refuse_overwrite(&output, &[&input])?;
-        let out_format = MeshFormat::of_path(&output)?;
+        files.guard(cwd, &args.output, &[&args.input])?;
         let steps = args
             .step
             .iter()
@@ -150,58 +163,32 @@ pub fn transform(cwd: &Path, args: &TransformArgs) -> Outcome {
             .collect::<Result<Vec<_>>>()?;
         // A 3MF is read as a project, so names, slots, part types, and the
         // slicer's settings come through, and is written back as one.
-        let mut project = if MeshFormat::of_path(&input)? == MeshFormat::ThreeMf {
-            slicecraft_formats::orca::read(&input)?
-        } else {
-            slicecraft_formats::orca::Project {
-                package: mesh_file::read_package(&input)?,
-                ..Default::default()
-            }
-        };
+        let mut project = files.project(cwd, &args.input)?;
         mesh::transform(&mut project.package.scene, &steps);
-        let note = match out_format {
-            MeshFormat::ThreeMf => super::fdm::write_project(&project, &output)?,
-            MeshFormat::Stl => {
-                let replaced = output.exists();
-                mesh_file::write_package(
-                    &project.package,
-                    slicecraft_formats::threemf::Layout::Single,
-                    &output,
-                )?;
-                written(&output, replaced)
-            }
-        };
         let report = mesh::report(&project.package.scene);
         let mut text = mesh::report_text(&report);
         for w in &project.warnings {
             text.push_str(&format!("warning: {w}\n"));
         }
+        let note = files.write(cwd, project, &args.output, Compression::Normal)?;
         Ok(Outcome::data(serde_json::to_value(&report)?, text).after(&note))
     })())
 }
 
-pub fn convert(cwd: &Path, args: &ConvertArgs) -> Outcome {
+pub fn convert(cwd: &Path, files: &Files, args: &ConvertArgs) -> Outcome {
     Outcome::from_result((|| {
         use slicecraft_application::fdm::edit::{self, Frame};
         use slicecraft_domain::scene::{Object, PartKind, Scene};
-        use slicecraft_formats::mesh_file::{self, MeshFormat};
-        let input = place(cwd, &args.input);
-        let output = place(cwd, &args.output);
-        super::output::refuse_overwrite(&output, &[&input])?;
-        let out_format = MeshFormat::of_path(&output)?;
+        use slicecraft_formats::mesh_file::MeshFormat;
+        files.guard(cwd, &args.output, &[&args.input])?;
+        let stl = !Files::is_memory(&args.output)
+            && MeshFormat::of_path(&place(cwd, &args.output))? == MeshFormat::Stl;
         let all = match args.parts.as_deref().unwrap_or("printed") {
             "printed" => false,
             "all" => true,
             other => bail!("parts '{other}': use printed or all"),
         };
-        let mut project = if MeshFormat::of_path(&input)? == MeshFormat::ThreeMf {
-            slicecraft_formats::orca::read(&input)?
-        } else {
-            slicecraft_formats::orca::Project {
-                package: mesh_file::read_package(&input)?,
-                ..Default::default()
-            }
-        };
+        let mut project = files.project(cwd, &args.input)?;
         if let Some(spec) = &args.part {
             // One object or part, alone, as a plain mesh of any type.
             let scene = &project.package.scene;
@@ -257,22 +244,11 @@ pub fn convert(cwd: &Path, args: &ConvertArgs) -> Outcome {
                 p.kind = PartKind::Normal;
             }
         }
-        if out_format == MeshFormat::Stl {
+        if stl {
             refuse_empty_stl(&project.package.scene)?;
         }
-        let note = match out_format {
-            MeshFormat::ThreeMf => super::fdm::write_project(&project, &output)?,
-            MeshFormat::Stl => {
-                let replaced = output.exists();
-                mesh_file::write_package(
-                    &project.package,
-                    slicecraft_formats::threemf::Layout::Single,
-                    &output,
-                )?;
-                written(&output, replaced)
-            }
-        };
         let report = mesh::report(&project.package.scene);
+        let note = files.write(cwd, project, &args.output, Compression::Normal)?;
         Ok(Outcome::data(serde_json::to_value(&report)?, mesh::report_text(&report)).after(&note))
     })())
 }
@@ -300,42 +276,100 @@ fn refuse_empty_stl(scene: &slicecraft_domain::scene::Scene) -> Result<()> {
     )
 }
 
-pub fn render(cwd: &Path, args: &RenderArgs) -> Outcome {
+pub fn render(cwd: &Path, files: &Files, args: &RenderArgs) -> Outcome {
     Outcome::from_result((|| {
-        let input = place(cwd, &args.input);
         let view_name = args.view.as_deref().unwrap_or("iso");
         let view = View::parse(view_name)
-            .with_context(|| format!("view '{view_name}': use iso, top, front, or right"))?;
+            .with_context(|| format!("view '{view_name}': use {}", View::NAMES))?;
         let size = args.size.unwrap_or(512).clamp(16, 4096);
         let renderer = SoftwareRenderer {
             view,
             background: [255, 255, 255],
             ..SoftwareRenderer::default()
         };
-        // A project is drawn in its filament colours: paint, parts, objects.
-        let picture = if slicecraft_formats::mesh_file::MeshFormat::of_path(&input)?
-            == slicecraft_formats::mesh_file::MeshFormat::ThreeMf
-        {
-            let project = slicecraft_formats::orca::read(&input)?;
-            let (mesh, colors) = slicecraft_application::fdm::colored_mesh(
-                &project.package.scene,
-                &project.filaments,
-            );
-            slicecraft_render::render_colored(&mesh, &colors, size, size, &renderer)
-        } else {
-            renderer.render(&MeshFileStore.read(&input)?.world_mesh(), size, size)
+        let frame = match (&args.origin, args.mm_per_px) {
+            (None, None) => None,
+            (Some(o), Some(mm)) if o.len() == 2 && mm > 0.0 => Some(ViewFrame {
+                view,
+                origin: [o[0], o[1]],
+                mm_per_px: mm,
+                width: size,
+                height: size,
+            }),
+            _ => bail!("give origin as U,V and mm_per_px above 0 together"),
         };
+        // A project is drawn in its filament colours: paint, parts, objects.
+        let mut project = files.project(cwd, &args.input)?;
+        let mut notes = String::new();
+        if !args.paint.is_empty() {
+            let paint = super::fdm::PaintArgs {
+                input: args.input.clone(),
+                output: args.input.clone(),
+                object: None,
+                slot: None,
+                z: None,
+                boxed: None,
+                facing: None,
+                subdivide: None,
+                ops: args.paint.clone(),
+            };
+            let ops = super::fdm::paint_ops(cwd, files, &project, &paint)?;
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let local = slicecraft_application::fdm::paint::PaintCache::default();
+            let r = slicecraft_application::fdm::paint::paint(
+                &mut project.package.scene,
+                &ops,
+                threads,
+                files.paint_cache().unwrap_or(&local),
+            )?;
+            for o in &r.ops {
+                notes.push_str(&format!(
+                    "preview op {}: {} whole, {} split, {:.1} mm²\n",
+                    o.op, o.whole, o.split, o.area
+                ));
+            }
+        }
+        let (mut picture, used) = super::fdm::render_scene(
+            &project.package.scene,
+            &project.filaments,
+            size,
+            &renderer,
+            frame,
+        );
+        if let Some(spacing) = args.grid {
+            if view == View::Iso {
+                bail!("grid needs an axis view: top, bottom, front, back, left, or right");
+            }
+            draw_grid(&mut picture, &used, spacing);
+        }
+        notes.push_str(&used.describe());
+        notes.push('\n');
         let bytes = preview_png(&picture)?;
-        let stem = input
-            .file_stem()
-            .map_or("model".into(), |s| s.to_string_lossy().into_owned());
+        let stem = if Files::is_memory(&args.input) {
+            args.input.display().to_string().replace(':', "-")
+        } else {
+            args.input
+                .file_stem()
+                .map_or("model".into(), |s| s.to_string_lossy().into_owned())
+        };
         let name = format!("{stem}-{view_name}.png");
+        let inputs: Vec<PathBuf> = if Files::is_memory(&args.input) {
+            Vec::new()
+        } else {
+            vec![place(cwd, &args.input)]
+        };
         Ok(Outcome::file(
             name.clone(),
             MediaType::Png,
             bytes,
-            Target::guarded(cwd, args.output.as_deref(), &name, &[&input])?,
-        ))
+            Target::guarded(
+                cwd,
+                args.output.as_deref(),
+                &name,
+                &inputs.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+            )?,
+        )
+        .after(&notes))
     })())
 }
 

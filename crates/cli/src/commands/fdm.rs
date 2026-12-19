@@ -12,23 +12,29 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 use slicecraft_application::fdm::check::{self, NamedKeepout};
 use slicecraft_application::fdm::edit::{self as edits, Edit};
+use slicecraft_application::fdm::paint::{
+    self as painting, OpKind, OpSpec, Select, ShellPick, ViewSelect, ViewShape,
+};
 use slicecraft_application::fdm::settings::{self, Config, Setting, SettingDiff};
 use slicecraft_application::fdm::spec::{self, ObjectSpec, PartSpec};
-use slicecraft_application::fdm::{self as usecase, Facing, PaintReport, Selection};
-use slicecraft_application::ports::{FdmSlicer, MeshFiles, PresetKind};
+use slicecraft_application::fdm::{self as usecase, Facing, PaintReport};
+use slicecraft_application::ports::{FdmSlicer, PresetKind};
 use slicecraft_domain::fdm::gcode::GcodeSummary;
 use slicecraft_domain::fdm::paint::PaintTree;
 use slicecraft_domain::fdm::{Color, Filament};
 use slicecraft_domain::printer::{self, FdmMachine, Printer};
+use slicecraft_domain::resin::Preview;
 use slicecraft_domain::scene::{Object, ObjectInfo, Part, PartKind, Scene};
-use slicecraft_formats::mesh_file::{MeshFileStore, MeshFormat};
+use slicecraft_domain::view::{View, ViewFrame};
+use slicecraft_formats::mesh_file::MeshFormat;
 use slicecraft_formats::orca::{self, Project};
 use slicecraft_orca::OrcaSlicer;
-use slicecraft_render::{preview_png, SoftwareRenderer};
+use slicecraft_render::{downscale, preview_png, render_items, Item, SoftwareRenderer};
 
 use super::args::OutputFormat;
+use super::files::{Compression, Files};
 use super::load_config;
-use super::output::{place, refuse_overwrite, written, Outcome, ScratchDir};
+use super::output::{place, written, Outcome, ScratchDir};
 
 #[derive(Debug, Clone, Args, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -177,17 +183,17 @@ pub struct EditArgs {
 #[derive(Debug, Clone, Args, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaintArgs {
-    /// A .3mf project.
+    /// A .3mf project (in scripts, also mem:NAME).
     pub input: PathBuf,
-    /// The new .3mf.
+    /// The new .3mf (in scripts, also mem:NAME, which may be the input).
     #[arg(short, long)]
     pub output: PathBuf,
     /// Object index or name. Defaults to every object.
     #[arg(long)]
     pub object: Option<String>,
-    /// Filament slot, 1-based.
+    /// Filament slot, 1-based, for the one op given by z, box, and facing.
     #[arg(long)]
-    pub slot: u32,
+    pub slot: Option<u32>,
     /// Height band FROM-TO in plate millimetres.
     #[arg(long)]
     pub z: Option<String>,
@@ -198,9 +204,81 @@ pub struct PaintArgs {
     /// up, down, side, or any.
     #[arg(long)]
     pub facing: Option<String>,
-    /// Split edge triangles down to this many mm; defaults to a quarter of the band.
+    /// Split edge triangles down to this many mm; defaults to a quarter of the region.
     #[arg(long)]
     pub subdivide: Option<f64>,
+    /// Ops applied in order, later over earlier, as JSON objects (see the tool's schema).
+    #[arg(long = "op", value_name = "JSON", value_parser = parse_op_json)]
+    #[serde(default)]
+    pub ops: Vec<PaintOp>,
+}
+
+fn parse_op_json(text: &str) -> Result<PaintOp, String> {
+    serde_json::from_str(text).map_err(|e| format!("op JSON: {e}"))
+}
+
+/// One painting op, as `fdm_paint` `ops` takes it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaintOp {
+    pub slot: Option<u32>,
+    pub object: Option<String>,
+    pub z: Option<Vec<f64>>,
+    #[serde(rename = "box")]
+    pub boxed: Option<Vec<f64>>,
+    pub facing: Option<String>,
+    pub sphere: Option<Vec<f64>>,
+    pub ellipsoid: Option<Vec<f64>>,
+    pub cylinder: Option<Vec<f64>>,
+    pub view: Option<String>,
+    pub polygon: Option<Vec<Vec<f64>>>,
+    pub frame: Option<FrameArgs>,
+    pub image: Option<PathBuf>,
+    pub palette: Option<std::collections::BTreeMap<String, u32>>,
+    pub tolerance: Option<u32>,
+    pub depth: Option<String>,
+    pub depth_range: Option<Vec<f64>>,
+    pub max_angle: Option<f64>,
+    pub shell: Option<usize>,
+    pub shell_at: Option<Vec<f64>>,
+    pub fill: Option<FillArgs>,
+    pub only: Option<Vec<u32>>,
+    pub except: Option<Vec<u32>>,
+    pub subdivide: Option<f64>,
+    pub despeckle: Option<f64>,
+    pub grow: Option<f64>,
+    pub shrink: Option<f64>,
+}
+
+/// Pixel coordinates of a picture: where pixel (0, 0) is and how big a pixel is.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameArgs {
+    pub origin: Vec<f64>,
+    pub mm_per_px: f64,
+}
+
+/// A bucket fill.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FillArgs {
+    pub seed: Vec<f64>,
+    pub max_angle: Option<f64>,
+    pub seed_angle: Option<f64>,
+    pub stop_at_paint: Option<bool>,
+}
+
+#[derive(Debug, Clone, Args, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveArgs {
+    /// A project: in scripts a memory project mem:NAME, or any .3mf.
+    pub input: PathBuf,
+    /// The .3mf (or .stl) file to write.
+    #[arg(short, long)]
+    pub output: PathBuf,
+    /// normal (default), fast (bigger, quicker), or stored.
+    #[arg(long)]
+    pub compression: Option<String>,
 }
 
 #[derive(Debug, Clone, Args, Deserialize)]
@@ -314,14 +392,46 @@ fn parse_filaments(texts: &[String]) -> Result<Vec<Filament>> {
 
 /// The plate picture the slicer shows, coloured by filament.
 fn plate_pictures(project: &Project) -> Result<(Vec<u8>, Vec<u8>)> {
-    let (mesh, colors) = usecase::colored_mesh(&project.package.scene, &project.filaments);
     let r = SoftwareRenderer {
         background: [58, 62, 70],
         ..SoftwareRenderer::default()
     };
-    let large = slicecraft_render::render_colored(&mesh, &colors, 512, 512, &r);
-    let small = slicecraft_render::render_colored(&mesh, &colors, 128, 128, &r);
+    // One render; the small picture is the large one averaged down.
+    let (large, _) = render_scene(&project.package.scene, &project.filaments, 512, &r, None);
+    let small = downscale(&large, 128, 128);
     Ok((preview_png(&large)?, preview_png(&small)?))
+}
+
+/// The scene's printed parts in their slot colours (paint by the slot
+/// covering most of each triangle), square, in `frame` or fitted.
+pub(crate) fn render_scene(
+    scene: &Scene,
+    filaments: &[Filament],
+    size: u32,
+    renderer: &SoftwareRenderer,
+    frame: Option<ViewFrame>,
+) -> (Preview, ViewFrame) {
+    let pictures = usecase::part_pictures(scene, filaments);
+    let mut items: Vec<Item<'_>> = Vec::new();
+    for p in &pictures {
+        let o = &scene.objects[p.object];
+        let transform = o.parts[p.part].transform.then(&o.transform);
+        items.push(Item {
+            mesh: &o.parts[p.part].mesh,
+            transform,
+            colors: Some(&p.colors),
+            hidden: (!p.hidden.is_empty()).then_some(p.hidden.as_slice()),
+        });
+        if !p.overlay.is_empty() {
+            items.push(Item {
+                mesh: &p.overlay,
+                transform,
+                colors: Some(&p.overlay_colors),
+                hidden: None,
+            });
+        }
+    }
+    render_items(&items, size, size, renderer, frame)
 }
 
 /// One part, as the reports list it.
@@ -370,6 +480,9 @@ pub struct ProjectReport {
     pub objects: Vec<ObjectReport>,
     /// Painted triangles per slot, as `[slot, triangles]`.
     pub painted: Vec<(u32, usize)>,
+    /// fdm_info of a painted project: surface per slot and specks (islands under 1 mm²).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paint_summary: Option<Vec<painting::SlotSummary>>,
     /// Whether the project carries `Metadata/project_settings.config`.
     pub has_settings: bool,
     /// Problems to look at before slicing.
@@ -421,7 +534,7 @@ fn report(project: &Project, machine: &FdmMachine, extra: Vec<String>) -> Result
     let config = orca::config(project)?;
     let mut painted: Vec<(u32, usize)> = Vec::new();
     for part in scene.objects.iter().flat_map(|o| &o.parts) {
-        for (_, code) in &part.paint {
+        for (_, code) in part.paint.iter() {
             let mut states = Vec::new();
             if let Ok(tree) = PaintTree::decode(code) {
                 tree.states(&mut states);
@@ -476,6 +589,7 @@ fn report(project: &Project, machine: &FdmMachine, extra: Vec<String>) -> Result
             })
             .collect(),
         painted,
+        paint_summary: None,
         has_settings: config.is_some(),
         warnings,
         diff: None,
@@ -554,6 +668,21 @@ fn report_text(r: &ProjectReport) -> String {
     for (slot, n) in &r.painted {
         out.push_str(&format!("paint: {n} triangle(s) use slot {slot}\n"));
     }
+    for a in r.paint_summary.iter().flatten() {
+        out.push_str(&format!(
+            "slot {}: {:.1} mm² of surface{}\n",
+            a.slot,
+            a.area,
+            if a.small_islands > 0 {
+                format!(
+                    ", {} speck(s) under 1 mm² (fdm_paint despeckle removes them)",
+                    a.small_islands
+                )
+            } else {
+                String::new()
+            }
+        ));
+    }
     if let Some(diff) = &r.diff {
         let both: Vec<&SettingDiff> = diff
             .iter()
@@ -595,16 +724,21 @@ fn deliver(r: &ProjectReport, json: bool, notes: &str) -> Result<Outcome> {
 }
 
 /// Read the parts a part spec names, in plate coordinates.
-fn read_parts(cwd: &Path, spec: &PartSpec) -> Result<Vec<Part>> {
+fn read_parts(cwd: &Path, files: &Files, spec: &PartSpec) -> Result<Vec<Part>> {
     let path = place(cwd, Path::new(&spec.file));
     let kind = spec.part_kind().map_err(anyhow::Error::msg)?;
     let stem = path
         .file_name()
         .map_or_else(|| spec.file.clone(), |s| s.to_string_lossy().into_owned());
     let mut parts = Vec::new();
-    match MeshFormat::of_path(&path)? {
+    let memory = Files::is_memory(Path::new(&spec.file));
+    match if memory {
+        MeshFormat::ThreeMf
+    } else {
+        MeshFormat::of_path(&path)?
+    } {
         MeshFormat::Stl => {
-            let scene = MeshFileStore.read(&path)?;
+            let scene = files.scene(cwd, Path::new(&spec.file))?;
             for o in scene.objects {
                 for mut p in o.parts {
                     p.transform = p.transform.then(&o.transform);
@@ -615,7 +749,7 @@ fn read_parts(cwd: &Path, spec: &PartSpec) -> Result<Vec<Part>> {
             }
         }
         MeshFormat::ThreeMf => {
-            let project = orca::read(&path)?;
+            let project = files.project(cwd, Path::new(&spec.file))?;
             for o in project.package.scene.objects {
                 let several = o.parts.len() > 1;
                 let object_slot = o.slot();
@@ -639,7 +773,10 @@ fn read_parts(cwd: &Path, spec: &PartSpec) -> Result<Vec<Part>> {
         }
     }
     if parts.is_empty() || parts.iter().any(|p| p.mesh.is_empty()) {
-        bail!("{} has a part with no triangles", path.display());
+        bail!(
+            "{} has a part with no triangles",
+            Files::shown(cwd, Path::new(&spec.file))
+        );
     }
     Ok(parts)
 }
@@ -663,7 +800,7 @@ struct Built {
     configs: Vec<(PathBuf, Project)>,
 }
 
-fn build_scene(cwd: &Path, specs: &[ObjectSpec], max_slot: u32) -> Result<Built> {
+fn build_scene(cwd: &Path, files: &Files, specs: &[ObjectSpec], max_slot: u32) -> Result<Built> {
     let mut built = Built::default();
     for spec in specs {
         for p in &spec.parts {
@@ -675,10 +812,11 @@ fn build_scene(cwd: &Path, specs: &[ObjectSpec], max_slot: u32) -> Result<Built>
         }
         let first = &spec.parts[0];
         let path = place(cwd, Path::new(&first.file));
-        let is_3mf = MeshFormat::of_path(&path)? == MeshFormat::ThreeMf;
+        let is_3mf = Files::is_memory(Path::new(&first.file))
+            || MeshFormat::of_path(&path)? == MeshFormat::ThreeMf;
         if spec.is_plain_file() && is_3mf {
             // A project keeps its objects, parts, slots, types, and settings.
-            let project = orca::read(&path)?;
+            let project = files.project(cwd, Path::new(&first.file))?;
             built.warnings.extend(project.warnings.iter().cloned());
             for name in NOT_CARRIED {
                 if project.package.attachment(name).is_some() {
@@ -704,7 +842,7 @@ fn build_scene(cwd: &Path, specs: &[ObjectSpec], max_slot: u32) -> Result<Built>
         }
         let mut parts = Vec::new();
         for p in &spec.parts {
-            parts.extend(read_parts(cwd, p)?);
+            parts.extend(read_parts(cwd, files, p)?);
         }
         let name = spec.name.clone().unwrap_or_else(|| {
             Path::new(&first.file)
@@ -971,23 +1109,37 @@ fn pad(mut filaments: Vec<Filament>, slots: u32) -> Vec<Filament> {
     filaments
 }
 
-pub(crate) fn write_project(project: &Project, output: &Path) -> Result<String> {
+pub(crate) fn write_project(
+    project: &Project,
+    output: &Path,
+    compression: Compression,
+) -> Result<String> {
     let replaced = output.exists();
     let pictures = plate_pictures(project)?;
-    // The installed slicer refuses projects that claim a newer version.
-    let application = slicer()?
-        .map(|s| s.application())
-        .unwrap_or_else(|| orca::DEFAULT_APPLICATION.to_string());
-    orca::write(project, output, Some(pictures), &application)?;
+    orca::write(
+        project,
+        output,
+        Some(pictures),
+        &application()?,
+        compression,
+    )?;
     Ok(written(output, replaced))
 }
 
-pub fn project(cwd: &Path, args: &ProjectArgs) -> Outcome {
+/// What a written project says made it. The installed slicer refuses
+/// projects that claim a newer version.
+fn application() -> Result<String> {
+    Ok(slicer()?
+        .map(|s| s.application())
+        .unwrap_or_else(|| orca::DEFAULT_APPLICATION.to_string()))
+}
+
+pub fn project(cwd: &Path, files: &Files, args: &ProjectArgs) -> Outcome {
     Outcome::from_result((|| {
         let config = load_config(cwd)?;
         let (printer, machine) =
             fdm_printer(args.printer.as_deref(), config.fdm.printer.as_deref())?;
-        let output = place(cwd, &args.output);
+        let output = args.output.clone();
         let filaments = if args.filament.is_empty() {
             config.fdm.filaments.clone()
         } else {
@@ -1020,14 +1172,15 @@ pub fn project(cwd: &Path, args: &ProjectArgs) -> Outcome {
         }
         let mut read: Vec<PathBuf> = specs
             .iter()
-            .flat_map(|s| s.parts.iter().map(|p| place(cwd, Path::new(&p.file))))
+            .flat_map(|s| s.parts.iter().map(|p| PathBuf::from(&p.file)))
             .collect();
-        read.extend(args.template.as_ref().map(|t| place(cwd, t)));
-        refuse_overwrite(
+        read.extend(args.template.clone());
+        files.guard(
+            cwd,
             &output,
             &read.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
         )?;
-        let built = build_scene(cwd, &specs, machine.filament_slots)?;
+        let built = build_scene(cwd, files, &specs, machine.filament_slots)?;
         let mut warnings = built.warnings;
         let mut project = Project::default();
         project.package.scene = built.scene;
@@ -1079,20 +1232,21 @@ pub fn project(cwd: &Path, args: &ProjectArgs) -> Outcome {
             }
         }
         warnings.extend(fit_tower(&mut project, &machine)?);
-        let note = write_project(&project, &output)?;
-        let back = orca::read(&output)?;
-        let mut r = report(&back, &machine, warnings)?;
+        // The report comes from the project as written, without reading it back.
+        let mut r = report(&project, &machine, warnings)?;
         r.settings_source = Some(source);
+        let note = files.write(cwd, project, &output, Compression::Normal)?;
         deliver(&r, args.format.is_json(), &note)
     })())
 }
 
-pub fn settings_cmd(cwd: &Path, args: &SettingsArgs) -> Outcome {
+pub fn settings_cmd(cwd: &Path, files: &Files, args: &SettingsArgs) -> Outcome {
     Outcome::from_result((|| {
-        let (input, output) = new_output(cwd, &args.input, &args.output)?;
+        let output = &args.output;
+        files.guard(cwd, output, &[&args.input])?;
         let config = load_config(cwd)?;
         let (_, machine) = fdm_printer(None, config.fdm.printer.as_deref())?;
-        let mut project = orca::read(&input)?;
+        let mut project = files.project(cwd, &args.input)?;
         let filaments = if args.filament.is_empty() {
             project.filaments.clone()
         } else {
@@ -1109,7 +1263,7 @@ pub fn settings_cmd(cwd: &Path, args: &SettingsArgs) -> Outcome {
         }
         let template = args.template.as_ref().map(|t| place(cwd, t));
         if let Some(t) = &template {
-            refuse_overwrite(&output, &[t])?;
+            files.guard(cwd, output, &[t])?;
         }
         // Without a template or stock choice, only the filaments change.
         let keep_own = template.is_none() && args.nozzle.is_none() && args.process.is_none();
@@ -1160,10 +1314,9 @@ pub fn settings_cmd(cwd: &Path, args: &SettingsArgs) -> Outcome {
         if !args.set.iter().any(|p| p.starts_with("wipe_tower_")) {
             warnings.extend(fit_tower(&mut project, &machine)?);
         }
-        let note = write_project(&project, &output)?;
-        let back = orca::read(&output)?;
-        let mut r = report(&back, &machine, warnings)?;
+        let mut r = report(&project, &machine, warnings)?;
         r.settings_source = Some(source);
+        let note = files.write(cwd, project, output, Compression::Normal)?;
         deliver(&r, args.format.is_json(), &note)
     })())
 }
@@ -1201,13 +1354,16 @@ fn fdm_machine(cwd: &Path) -> Result<FdmMachine> {
     Ok(fdm_printer(None, config.fdm.printer.as_deref())?.1)
 }
 
-pub fn info(cwd: &Path, args: &InfoArgs) -> Outcome {
+pub fn info(cwd: &Path, files: &Files, args: &InfoArgs) -> Outcome {
     Outcome::from_result((|| {
         let machine = fdm_machine(cwd)?;
-        let project = orca::read(&place(cwd, &args.input))?;
+        let project = files.project(cwd, &args.input)?;
         let mut r = report(&project, &machine, Vec::new())?;
+        if !r.painted.is_empty() {
+            r.paint_summary = Some(painting::paint_summary(&project.package.scene));
+        }
         if let Some(other) = &args.diff {
-            let other = orca::read(&place(cwd, other))?;
+            let other = files.project(cwd, other)?;
             let a = orca::config(&project)?.unwrap_or_default();
             let b = orca::config(&other)?.unwrap_or_default();
             r.diff = Some(settings::diff(&a, &b));
@@ -1234,16 +1390,10 @@ fn slots_of(project: &Project) -> u32 {
         .map_or(16, |m| m.filament_slots)
 }
 
-fn new_output(cwd: &Path, input: &Path, output: &Path) -> Result<(PathBuf, PathBuf)> {
-    let (input, output) = (place(cwd, input), place(cwd, output));
-    refuse_overwrite(&output, &[&input])?;
-    Ok((input, output))
-}
-
-pub fn assign(cwd: &Path, args: &AssignArgs) -> Outcome {
+pub fn assign(cwd: &Path, files: &Files, args: &AssignArgs) -> Outcome {
     Outcome::from_result((|| {
-        let (input, output) = new_output(cwd, &args.input, &args.output)?;
-        let mut project = orca::read(&input)?;
+        files.guard(cwd, &args.output, &[&args.input])?;
+        let mut project = files.project(cwd, &args.input)?;
         let slots = slots_of(&project);
         let mut done = String::new();
         for spec in &args.assign {
@@ -1253,7 +1403,7 @@ pub fn assign(cwd: &Path, args: &AssignArgs) -> Outcome {
         if let Some(moved) = fit_tower(&mut project, &fdm_machine(cwd)?)? {
             done.push_str(&format!("warning: {moved}\n"));
         }
-        let note = write_project(&project, &output)?;
+        let note = files.write(cwd, project, &args.output, Compression::Normal)?;
         Ok(Outcome::text(done).after(&note))
     })())
 }
@@ -1269,12 +1419,13 @@ fn parse_add(text: &str) -> Result<(String, PartSpec)> {
     ))
 }
 
-pub fn edit(cwd: &Path, args: &EditArgs) -> Outcome {
+pub fn edit(cwd: &Path, files: &Files, args: &EditArgs) -> Outcome {
     Outcome::from_result((|| {
-        let (input, output) = new_output(cwd, &args.input, &args.output)?;
+        let output = &args.output;
+        files.guard(cwd, output, &[&args.input])?;
         let machine = fdm_machine(cwd)?;
         let frame = edits::Frame::parse(args.frame.as_deref().unwrap_or("object"))?;
-        let mut project = orca::read(&input)?;
+        let mut project = files.project(cwd, &args.input)?;
         // Renames first: later targets may use the new names or the old ones
         // (a rename moves nothing, so indices stay).
         let renames: Vec<Edit> = args
@@ -1306,8 +1457,8 @@ pub fn edit(cwd: &Path, args: &EditArgs) -> Outcome {
             if target.part.is_some() {
                 bail!("'{object}': add parts to an object, not a part");
             }
-            refuse_overwrite(&output, &[&place(cwd, Path::new(&part.file))])?;
-            adds.push((target.object, read_parts(cwd, &part)?));
+            files.guard(cwd, output, &[Path::new(&part.file)])?;
+            adds.push((target.object, read_parts(cwd, files, &part)?));
         }
         if list.is_empty() && adds.is_empty() && done.is_empty() {
             bail!("nothing to do: give rename, type, set, add, or remove");
@@ -1341,9 +1492,8 @@ pub fn edit(cwd: &Path, args: &EditArgs) -> Outcome {
         }
         done.extend(edits::apply(&mut project.package.scene, list)?);
         warnings.extend(fit_tower(&mut project, &machine)?);
-        let note = write_project(&project, &output)?;
-        let back = orca::read(&output)?;
-        let r = report(&back, &machine, warnings)?;
+        let r = report(&project, &machine, warnings)?;
+        let note = files.write(cwd, project, output, Compression::Normal)?;
         let notes = format!(
             "{}{note}",
             done.iter().map(|d| format!("{d}\n")).collect::<String>()
@@ -1362,20 +1512,28 @@ fn numbers<const N: usize>(text: &str, sep: char, what: &str) -> Result<[f64; N]
         .map_err(|_| anyhow::anyhow!("{what} '{text}' needs {N} numbers"))
 }
 
-pub fn paint(cwd: &Path, args: &PaintArgs) -> Outcome {
-    Outcome::from_result((|| {
-        let (input, output) = new_output(cwd, &args.input, &args.output)?;
-        let mut project = orca::read(&input)?;
-        let slots = slots_of(&project);
-        if args.slot == 0 || args.slot > slots.min(slicecraft_domain::fdm::paint::MAX_STATE) {
-            bail!("slot {} is outside 1..{}", args.slot, slots);
-        }
+fn exact<const N: usize>(v: &[f64], what: &str) -> Result<[f64; N]> {
+    v.try_into()
+        .map_err(|_| anyhow!("{what} takes {N} numbers, not {}", v.len()))
+}
+
+/// Ops from `fdm_paint` arguments, checked against the project.
+pub(crate) fn paint_ops(
+    cwd: &Path,
+    files: &Files,
+    project: &Project,
+    args: &PaintArgs,
+) -> Result<Vec<OpSpec>> {
+    let mut list: Vec<PaintOp> = Vec::new();
+    let shorthand =
+        args.slot.is_some() || args.z.is_some() || args.boxed.is_some() || args.facing.is_some();
+    if shorthand {
         let z = match &args.z {
             Some(t) => {
                 let (a, b) = t
                     .split_once('-')
                     .with_context(|| format!("z '{t}' is not FROM-TO"))?;
-                Some([
+                Some(vec![
                     a.trim().parse::<f64>().context("z from")?,
                     b.trim().parse::<f64>().context("z to")?,
                 ])
@@ -1385,46 +1543,375 @@ pub fn paint(cwd: &Path, args: &PaintArgs) -> Outcome {
         let boxed = args
             .boxed
             .as_deref()
-            .map(|b| numbers::<6>(b, ',', "box"))
+            .map(|b| numbers::<6>(b, ',', "box").map(|v| v.to_vec()))
             .transpose()?;
-        let facing = Facing::parse(args.facing.as_deref().unwrap_or("any"))?;
-        if z.is_none() && boxed.is_none() && facing == Facing::Any {
-            bail!("say what to paint: z, box, or facing");
-        }
-        let scene = &project.package.scene;
-        let objects: Vec<usize> = match &args.object {
-            Some(key) => vec![usecase::find_object(scene, key)?],
-            None => (0..scene.objects.len()).collect(),
+        list.push(PaintOp {
+            slot: Some(args.slot.context("give slot with z, box, or facing")?),
+            object: None,
+            z,
+            boxed,
+            facing: args.facing.clone(),
+            sphere: None,
+            ellipsoid: None,
+            cylinder: None,
+            view: None,
+            polygon: None,
+            frame: None,
+            image: None,
+            palette: None,
+            tolerance: None,
+            depth: None,
+            depth_range: None,
+            max_angle: None,
+            shell: None,
+            shell_at: None,
+            fill: None,
+            only: None,
+            except: None,
+            subdivide: args.subdivide,
+            despeckle: None,
+            grow: None,
+            shrink: None,
+        });
+    }
+    list.extend(args.ops.iter().cloned());
+    if list.is_empty() {
+        bail!("say what to paint: slot with z, box, or facing, or ops");
+    }
+    let slots = slots_of(project).min(slicecraft_domain::fdm::paint::MAX_STATE);
+    let scene = &project.package.scene;
+    let mut out = Vec::new();
+    for (i, op) in list.iter().enumerate() {
+        let at = |e: anyhow::Error| e.context(format!("op {i}"));
+        out.extend(op_specs(cwd, files, scene, op, args.object.as_deref(), slots).map_err(at)?);
+    }
+    Ok(out)
+}
+
+fn check_slot(slot: u32, slots: u32, erase: bool) -> Result<()> {
+    if (slot == 0 && !erase) || slot > slots {
+        bail!("slot {slot} is outside {}..{slots}", u32::from(!erase));
+    }
+    Ok(())
+}
+
+fn op_specs(
+    cwd: &Path,
+    files: &Files,
+    scene: &Scene,
+    op: &PaintOp,
+    default_object: Option<&str>,
+    slots: u32,
+) -> Result<Vec<OpSpec>> {
+    let _ = files;
+    let objects = match op.object.as_deref().or(default_object) {
+        Some(key) => Some(vec![usecase::find_object(scene, key)?]),
+        None => None,
+    };
+    let actions = [
+        op.despeckle.is_some(),
+        op.grow.is_some(),
+        op.shrink.is_some(),
+        op.image.is_some(),
+    ]
+    .iter()
+    .filter(|b| **b)
+    .count();
+    if actions > 1 {
+        bail!("give one of despeckle, grow, shrink, or image per op");
+    }
+    for s in op.only.iter().chain(&op.except).flatten() {
+        check_slot(*s, slots, false)?;
+    }
+    let view = op
+        .view
+        .as_deref()
+        .map(|v| {
+            View::parse(v).with_context(|| {
+                format!("view '{v}': use front, back, left, right, top, or bottom")
+            })
+        })
+        .transpose()?;
+    let frame = |width: u32, height: u32| -> Result<Option<ViewFrame>> {
+        let Some(f) = &op.frame else {
+            return Ok(None);
         };
-        let selection = Selection { z, boxed, facing };
-        let r: PaintReport = usecase::paint(
-            &mut project.package.scene,
-            &objects,
-            args.slot,
-            &selection,
-            args.subdivide,
-        );
-        if r.whole + r.split == 0 {
-            bail!("nothing matched: no triangle is inside the region");
+        let view = view.context("frame needs view")?;
+        if f.mm_per_px.is_nan() || f.mm_per_px <= 0.0 {
+            bail!("frame mm_per_px must be above 0");
         }
-        let moved = fit_tower(&mut project, &fdm_machine(cwd)?)?;
-        let note = write_project(&project, &output)?;
-        let text = format!(
-            "slot {}: {} triangle(s) painted whole, {} split at the edge{}\n",
-            args.slot,
-            r.whole,
-            r.split,
-            if r.kept > 0 {
-                format!(", {} with older split paint left alone", r.kept)
+        Ok(Some(ViewFrame {
+            view,
+            origin: exact::<2>(&f.origin, "frame origin")?,
+            mm_per_px: f.mm_per_px,
+            width,
+            height,
+        }))
+    };
+    let mut select = Select {
+        z: op.z.as_deref().map(|v| exact::<2>(v, "z")).transpose()?,
+        boxed: op
+            .boxed
+            .as_deref()
+            .map(|v| exact::<6>(v, "box"))
+            .transpose()?,
+        facing: Facing::parse(op.facing.as_deref().unwrap_or("any"))?,
+        sphere: op
+            .sphere
+            .as_deref()
+            .map(|v| exact::<4>(v, "sphere"))
+            .transpose()?,
+        ellipsoid: op
+            .ellipsoid
+            .as_deref()
+            .map(|v| exact::<6>(v, "ellipsoid"))
+            .transpose()?,
+        cylinder: op
+            .cylinder
+            .as_deref()
+            .map(|v| exact::<7>(v, "cylinder"))
+            .transpose()?,
+        view: None,
+        shell: match (op.shell, &op.shell_at) {
+            (Some(_), Some(_)) => bail!("give shell or shell_at, not both"),
+            (Some(n), None) => Some(ShellPick::Index(n)),
+            (None, Some(p)) => Some(ShellPick::At(exact::<3>(p, "shell_at")?)),
+            (None, None) => None,
+        },
+        fill: op
+            .fill
+            .as_ref()
+            .map(|f| -> Result<painting::FillSpec> {
+                Ok(painting::FillSpec {
+                    seed: exact::<3>(&f.seed, "fill seed")?,
+                    max_angle: f.max_angle.unwrap_or(30.0),
+                    seed_angle: f.seed_angle.unwrap_or(75.0),
+                    stop_at_paint: f.stop_at_paint.unwrap_or(true),
+                })
+            })
+            .transpose()?,
+        only: op.only.clone().unwrap_or_default(),
+        except: op.except.clone().unwrap_or_default(),
+    };
+    let visible = match op.depth.as_deref() {
+        None | Some("visible") => true,
+        Some("through") => false,
+        Some(other) => bail!("depth '{other}': use visible or through"),
+    };
+    let view_select = |shape: ViewShape| -> Result<ViewSelect> {
+        Ok(ViewSelect {
+            view: view.context("polygon, image, depth, depth_range, and max_angle need view")?,
+            shape,
+            visible,
+            depth_range: op
+                .depth_range
+                .as_deref()
+                .map(|v| exact::<2>(v, "depth_range"))
+                .transpose()?,
+            max_angle: op.max_angle,
+        })
+    };
+    let wants_view = view.is_some()
+        || op.polygon.is_some()
+        || op.depth.is_some()
+        || op.depth_range.is_some()
+        || op.max_angle.is_some();
+    let spec = |kind: OpKind| OpSpec {
+        objects: objects.clone(),
+        kind,
+        subdivide: op.subdivide,
+    };
+    if let Some(area) = op.despeckle {
+        if op.slot.is_some() || !select.is_empty() || wants_view {
+            bail!("despeckle takes only object");
+        }
+        if area.is_nan() || area <= 0.0 {
+            bail!("despeckle is an area in mm² above 0");
+        }
+        return Ok(vec![spec(OpKind::Despeckle { area })]);
+    }
+    if let Some(image) = &op.image {
+        if op.slot.is_some() || op.polygon.is_some() {
+            bail!("an image op takes its slots from palette, and no polygon");
+        }
+        let palette = op
+            .palette
+            .as_ref()
+            .context("an image op needs palette: colour to slot, for example {\"#ff0000\": 4}")?;
+        let path = if Files::is_memory(image) {
+            bail!("image is a PNG file, not a memory project");
+        } else {
+            place(cwd, image)
+        };
+        let bytes =
+            std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        let picture = slicecraft_render::read_png(&bytes)
+            .with_context(|| format!("in {}", path.display()))?;
+        let frame = frame(picture.width, picture.height)?.context(
+            "an image op needs frame (origin and mm_per_px, as mesh_render reports them)",
+        )?;
+        let mut colors = Vec::new();
+        for (text, slot) in palette {
+            check_slot(*slot, slots, true)?;
+            let c = Color::parse(text).map_err(anyhow::Error::msg)?;
+            colors.push((c.0, *slot));
+        }
+        if colors.len() > 250 {
+            bail!("palette has more than 250 colours");
+        }
+        let tolerance = i32::try_from(op.tolerance.unwrap_or(24)).unwrap_or(255);
+        let labels: Vec<u8> = picture
+            .rgb
+            .chunks_exact(3)
+            .map(|px| {
+                colors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (c, _))| {
+                        let d = (0..3)
+                            .map(|k| (i32::from(px[k]) - i32::from(c[k])).abs())
+                            .max()
+                            .unwrap_or(0);
+                        (d, i)
+                    })
+                    .filter(|(d, _)| *d <= tolerance)
+                    .min()
+                    .map_or(255, |(_, i)| i as u8)
+            })
+            .collect();
+        let labels = std::sync::Arc::new(labels);
+        let mut out = Vec::new();
+        for (i, (_, slot)) in colors.iter().enumerate() {
+            let mut sel = select.clone();
+            sel.view = Some(view_select(ViewShape::Labels {
+                frame,
+                labels: labels.clone(),
+                label: i as u8,
+            })?);
+            out.push(spec(OpKind::Paint {
+                slot: *slot,
+                select: sel,
+            }));
+        }
+        return Ok(out);
+    }
+    if wants_view {
+        let shape = match &op.polygon {
+            None => ViewShape::Everything,
+            Some(points) => {
+                let frame = frame(0, 0)?;
+                let pts = points
+                    .iter()
+                    .map(|p| {
+                        let [x, y] = exact::<2>(p, "a polygon point")?;
+                        Ok(match &frame {
+                            Some(f) => f.to_view(x, y),
+                            None => [x, y],
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                ViewShape::Polygon(pts)
+            }
+        };
+        select.view = Some(view_select(shape)?);
+    } else if op.frame.is_some() {
+        bail!("frame needs view and polygon or image");
+    }
+    if let Some(d) = op.grow.or(op.shrink) {
+        let slot = op.slot.context("grow and shrink need slot")?;
+        check_slot(slot, slots, false)?;
+        if d.is_nan() || d <= 0.0 {
+            bail!("grow and shrink take a distance in mm above 0");
+        }
+        let kind = if op.grow.is_some() {
+            OpKind::Grow {
+                slot,
+                distance: d,
+                select,
+            }
+        } else {
+            OpKind::Shrink {
+                slot,
+                distance: d,
+                select,
+            }
+        };
+        return Ok(vec![spec(kind)]);
+    }
+    let slot = op
+        .slot
+        .context("give slot (0 erases), or despeckle, grow, shrink, or image")?;
+    check_slot(slot, slots, true)?;
+    if select.is_empty() {
+        bail!("say what to paint: z, box, facing, sphere, ellipsoid, cylinder, view, shell, shell_at, fill, only, or except");
+    }
+    Ok(vec![spec(OpKind::Paint { slot, select })])
+}
+
+fn paint_text(r: &PaintReport) -> String {
+    let mut out = String::new();
+    for o in &r.ops {
+        out.push_str(&format!(
+            "op {}{}: {} triangle(s) painted whole, {} split at the edge, {:.1} mm² changed{}\n",
+            o.op,
+            o.slot.map_or(String::new(), |s| format!(" slot {s}")),
+            o.whole,
+            o.split,
+            o.area,
+            if o.kept > 0 {
+                format!(", {} with older split paint left alone", o.kept)
             } else {
                 String::new()
             }
-        );
-        let text = match moved {
-            Some(m) => format!("{text}warning: {m}\n"),
-            None => text,
-        };
+        ));
+    }
+    for a in &r.slots {
+        out.push_str(&format!("slot {}: {:.1} mm² of surface\n", a.slot, a.area));
+    }
+    for w in &r.warnings {
+        out.push_str(&format!("warning: {w}\n"));
+    }
+    out
+}
+
+pub fn paint(cwd: &Path, files: &Files, args: &PaintArgs) -> Outcome {
+    Outcome::from_result((|| {
+        files.guard(cwd, &args.output, &[&args.input])?;
+        let mut project = files.project(cwd, &args.input)?;
+        let ops = paint_ops(cwd, files, &project, args)?;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let local = painting::PaintCache::default();
+        let cache = files.paint_cache().unwrap_or(&local);
+        let mut r: PaintReport = painting::paint(&mut project.package.scene, &ops, threads, cache)?;
+        if r.ops.iter().all(|o| o.whole + o.split == 0) {
+            bail!("nothing changed: no triangle matched, or they already had those slots");
+        }
+        if let Some(m) = fit_tower(&mut project, &fdm_machine(cwd)?)? {
+            r.warnings.push(m);
+        }
+        let note = files.write(cwd, project, &args.output, Compression::Normal)?;
+        let text = paint_text(&r);
         Ok(Outcome::data(serde_json::to_value(&r)?, text).after(&note))
+    })())
+}
+
+pub fn save(cwd: &Path, files: &Files, args: &SaveArgs) -> Outcome {
+    Outcome::from_result((|| {
+        if Files::is_memory(&args.output) {
+            bail!("fdm_save writes a file: give a .3mf (or .stl) path as output");
+        }
+        files.guard(cwd, &args.output, &[&args.input])?;
+        let compression =
+            super::files::parse_compression(args.compression.as_deref().unwrap_or("normal"))?;
+        let project = files.project(cwd, &args.input)?;
+        let triangles = project.package.scene.triangles();
+        let note = files.write(cwd, project, &args.output, compression)?;
+        files.saved(&args.input);
+        Ok(Outcome::text(format!(
+            "{} saved: {triangles} triangles\n",
+            Files::shown(cwd, &args.input)
+        ))
+        .after(&note))
     })())
 }
 
@@ -1460,17 +1947,20 @@ pub struct SliceReport {
     pub warnings: Vec<String>,
 }
 
-pub fn slice(cwd: &Path, args: &SliceArgs) -> Outcome {
+pub fn slice(cwd: &Path, files: &Files, args: &SliceArgs) -> Outcome {
     Outcome::from_result((|| {
         let input = place(cwd, &args.input);
+        let memory = Files::is_memory(&args.input);
         let output = match &args.output {
             Some(o) => place(cwd, o),
+            None if memory => bail!("give output: {} is a memory project", args.input.display()),
             None => input.with_extension("gcode"),
         };
-        refuse_overwrite(&output, &[&input])?;
-        let project = orca::read(&input)?;
+        files.guard(cwd, &output, &[&args.input])?;
+        let project = files.project(cwd, &args.input)?;
+        let shown = Files::shown(cwd, &args.input);
         if orca::config(&project)?.is_none() {
-            bail!("{} has no slicer settings: give it settings with fdm_settings (a template or nozzle) first", input.display());
+            bail!("{shown} has no slicer settings: give it settings with fdm_settings (a template or nozzle) first");
         }
         // The slicer refuses such a plate without naming the object.
         let machine = fdm_machine(cwd)?;
@@ -1486,9 +1976,20 @@ pub fn slice(cwd: &Path, args: &SliceArgs) -> Outcome {
             "no ElegooSlicer or OrcaSlicer found: install one, or set SLICECRAFT_SLICER to its binary",
         )?;
         let scratch = ScratchDir::new("fdm-slice");
+        // A memory project goes to the slicer as a file only it reads: no
+        // pictures, light compression.
+        let model = if memory {
+            let dir = scratch.join("model");
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join("project.3mf");
+            orca::write(&project, &path, None, &application()?, Compression::Fast)?;
+            path
+        } else {
+            input.clone()
+        };
         let started = Instant::now();
         let run = slicer.slice(
-            &input,
+            &model,
             &scratch,
             Duration::from_secs(args.timeout.unwrap_or(600)),
         )?;
@@ -1527,13 +2028,12 @@ pub fn slice(cwd: &Path, args: &SliceArgs) -> Outcome {
         slicecraft_formats::mesh_file::create_parent(&output)?;
         let source = &run.gcode[0];
         if args.thumbnail.unwrap_or(true) {
-            let (mesh, colors) = usecase::colored_mesh(&project.package.scene, &project.filaments);
-            let picture = slicecraft_render::render_colored(
-                &mesh,
-                &colors,
-                144,
+            let (picture, _) = render_scene(
+                &project.package.scene,
+                &project.filaments,
                 144,
                 &SoftwareRenderer::default(),
+                None,
             );
             let png = preview_png(&picture)?;
             let reader = BufReader::with_capacity(1 << 20, File::open(source)?);
@@ -1615,25 +2115,18 @@ fn slice_text(r: &SliceReport) -> String {
     out
 }
 
-pub fn thumbnail(cwd: &Path, args: &ThumbnailArgs) -> Outcome {
+pub fn thumbnail(cwd: &Path, files: &Files, args: &ThumbnailArgs) -> Outcome {
     Outcome::from_result((|| {
         let gcode = place(cwd, &args.gcode);
         let size = args.size.unwrap_or(144).clamp(16, 512);
-        let model = place(cwd, &args.model);
-        let picture = if MeshFormat::of_path(&model)? == MeshFormat::ThreeMf {
-            let project = orca::read(&model)?;
-            let (mesh, colors) = usecase::colored_mesh(&project.package.scene, &project.filaments);
-            slicecraft_render::render_colored(
-                &mesh,
-                &colors,
-                size,
-                size,
-                &SoftwareRenderer::default(),
-            )
-        } else {
-            let scene = MeshFileStore.read(&model)?;
-            SoftwareRenderer::default().render_mesh(&scene.world_mesh(), size, size)
-        };
+        let project = files.project(cwd, &args.model)?;
+        let (picture, _) = render_scene(
+            &project.package.scene,
+            &project.filaments,
+            size,
+            &SoftwareRenderer::default(),
+            None,
+        );
         let png = preview_png(&picture)?;
         let temp = gcode.with_extension("gcode.slicecraft-tmp");
         {

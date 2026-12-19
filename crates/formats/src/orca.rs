@@ -19,7 +19,8 @@ use slicecraft_domain::fdm::Filament;
 use slicecraft_domain::geometry::Transform;
 use slicecraft_domain::scene::PartKind;
 
-use crate::mesh_file::{read_raw, write_package};
+use crate::mesh_file::{read_raw, write_package_with};
+use crate::threemf::Compression;
 use crate::threemf::{assign_ids, Layout, Package};
 
 pub const MODEL_SETTINGS: &str = "Metadata/model_settings.config";
@@ -456,7 +457,9 @@ pub fn write(
     path: &Path,
     plate_png: Option<(Vec<u8>, Vec<u8>)>,
     application: &str,
+    compression: Compression,
 ) -> Result<()> {
+    // A copy is cheap: meshes and paint are shared.
     let mut package = project.package.clone();
     package.attachments.retain(|(name, _)| !stale(name));
     if let Some((large, small)) = plate_png {
@@ -498,7 +501,7 @@ pub fn write(
         scene.set_metadata("CreationDate", today.clone());
     }
     scene.set_metadata("ModificationDate", today);
-    write_package(&package, Layout::Split, path)
+    write_package_with(&package, Layout::Split, path, compression)
 }
 
 /// Copy the settings of a slicer-saved project into `project`: the project
@@ -552,14 +555,14 @@ mod tests {
         body.settings.push(("enable_support".into(), "1".into()));
         body.parts.push(Part {
             name: "Logo".into(),
-            mesh: Mesh::cuboid([5.0, 5.0, 20.0], [15.0, 15.0, 21.0]),
+            mesh: Mesh::cuboid([5.0, 5.0, 20.0], [15.0, 15.0, 21.0]).into(),
             filament: Some(4),
             settings: vec![("source_file".into(), "logo.stl".into())],
             ..Part::default()
         });
         body.parts.push(Part {
             name: "Blocker".into(),
-            mesh: Mesh::cuboid([0.0; 3], [2.0; 3]),
+            mesh: Mesh::cuboid([0.0; 3], [2.0; 3]).into(),
             kind: PartKind::SupportBlocker,
             ..Part::default()
         });
@@ -610,6 +613,7 @@ mod tests {
             &path,
             Some((vec![1], vec![2])),
             DEFAULT_APPLICATION,
+            Compression::Normal,
         )
         .unwrap();
         let back = read(&path).unwrap();
@@ -650,7 +654,14 @@ mod tests {
         let mut bare = back.clone();
         bare.package.remove_attachment(PROJECT_SETTINGS);
         let path2 = temp("bare.3mf");
-        write(&bare, &path2, None, DEFAULT_APPLICATION).unwrap();
+        write(
+            &bare,
+            &path2,
+            None,
+            DEFAULT_APPLICATION,
+            Compression::Normal,
+        )
+        .unwrap();
         assert_eq!(read(&path2).unwrap().filaments[3].color.hex(), "#0000FF");
         let _ = std::fs::remove_file(path);
     }

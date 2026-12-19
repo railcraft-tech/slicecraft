@@ -7,21 +7,22 @@ use anyhow::Result;
 use base64::Engine as _;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
-    ToolAnnotations,
+    JsonObject, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
+    ServerCapabilities, ServerConfig, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 
+use super::files::{Files, Progress};
 use super::output::{CommandOutput, Frontend};
 use super::tools;
 
 pub const INSTRUCTIONS: &str = "slicecraft prepares 3D prints. Every tool needs cwd, an absolute working directory; relative paths and slicecraft.yaml are resolved from it.\n\
 Resin (Elegoo Saturn 4 Ultra 16K by default): mesh_info to check a model, resin_slice to make a .goo or .ctb, resin_info and resin_layer (output inline) to check the result, resin_edit to change exposure or convert format.\n\
-FDM multi-colour (Elegoo Centauri Carbon 2, 4 CANVAS slots): fdm_project builds an OrcaSlicer/ElegooSlicer 3MF (NAME=a.stl@1 + b.stl@2 makes one object of co-registered parts; nozzle picks stock presets; template copies a user's settings), fdm_settings re-applies settings to a project, fdm_edit renames, retypes, adds and removes parts and sets per-object settings, fdm_assign and fdm_paint change slots and paint, fdm_info reads a project with its key settings and warnings, fdm_slice slices it with the installed slicer and reports time and filament per slot.\n\
-Pictures: mesh_render, resin_layer, and resin_preview with output inline return images you can look at; check a model before slicing.\n\
-Tools never change their input file: give a new output (fdm_thumbnail is the exception: it edits the G-code it is given). script_run chains tools in one call; script_reference lists every script function, its arguments, and the fields of its results.";
+FDM multi-colour (Elegoo Centauri Carbon 2, 4 CANVAS slots): fdm_project builds an OrcaSlicer/ElegooSlicer 3MF (NAME=a.stl@1 + b.stl@2 makes one object of co-registered parts; nozzle picks stock presets; template copies a user's settings), fdm_settings re-applies settings to a project, fdm_edit renames, retypes, adds and removes parts and sets per-object settings, fdm_assign changes slots, fdm_paint paints with a list of ops in one call (bands, boxes, spheres, capsules, polygons or label pictures drawn in a front/back/left/right/top/bottom view on what that view sees, shells, bucket fills, recolouring, despeckle), fdm_info reads a project with its key settings and warnings, fdm_slice slices it with the installed slicer and reports time and filament per slot.\n\
+Pictures: mesh_render, resin_layer, and resin_preview with output inline return images you can look at; check a model before slicing. mesh_render prints its frame (mm per pixel), draws a mm grid, and previews paint ops.\n\
+Tools never change their input file: give a new output (fdm_thumbnail is the exception: it edits the G-code it is given). script_run chains tools in one call and can keep a project in memory between them (output mem:NAME, then fdm_save once); script_reference lists every script function, its arguments, and the fields of its results.";
 
 pub fn serve() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -71,7 +72,7 @@ impl ServerHandler for Server {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let Some(tool) = tools()
             .iter()
@@ -81,11 +82,43 @@ impl ServerHandler for Server {
         };
         let run = tool.run;
         let args = Value::Object(request.arguments.unwrap_or_default());
-        let output =
-            match tokio::task::spawn_blocking(move || run(&args).deliver(Frontend::Mcp)).await {
-                Ok(output) => output,
-                Err(err) => CommandOutput::error(1, format!("slicecraft: {err}\n")),
-            };
+        // With a progress token, progress lines become notifications while
+        // the tool runs, so a client waiting on a long script hears from it.
+        let (progress, forward) = match context.meta.get_progress_token() {
+            Some(token) => {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let peer = context.peer.clone();
+                let forward = tokio::spawn(async move {
+                    let mut n = 0.0;
+                    while let Some(message) = rx.recv().await {
+                        n += 1.0;
+                        let _ = peer
+                            .notify_progress(
+                                ProgressNotificationParam::new(token.clone(), n)
+                                    .with_message(message),
+                            )
+                            .await;
+                    }
+                });
+                let send: Progress = Arc::new(move |line: &str| {
+                    let _ = tx.send(line.to_string());
+                });
+                (Some(send), Some(forward))
+            }
+            None => (None, None),
+        };
+        let output = match tokio::task::spawn_blocking(move || {
+            let files = Files::DISK.with_progress(progress);
+            run(&args, &files).deliver(Frontend::Mcp)
+        })
+        .await
+        {
+            Ok(output) => output,
+            Err(err) => CommandOutput::error(1, format!("slicecraft: {err}\n")),
+        };
+        if let Some(forward) = forward {
+            let _ = forward.await;
+        }
         Ok(tool_result(output).into())
     }
 }
