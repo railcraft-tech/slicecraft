@@ -56,6 +56,21 @@ slicecraft fdm paint p3.3mf -o p4.3mf --object Lid --slot 3 --z 10-12 --subdivid
 - Painting uses the slicers' own colour-painting code; triangles crossing a region's edge are split in the paint code down to `--subdivide` mm, never in the mesh, also over earlier paint, so two regions that meet leave no seam.
 - `mesh render` draws a project in its filament colours, split paint included.
 
+## Size and scale
+
+```text
+slicecraft mesh size enclosure.3mf
+slicecraft mesh scale enclosure.3mf -o big.3mf --target Lid --height 25
+slicecraft mesh scale enclosure.3mf -o half.3mf --scale 50% --arrange true
+slicecraft mesh scale enclosure.3mf -o logo.3mf --target "Lid/1" --scale 120%
+```
+
+- `mesh size` lists the plate's size, each object's size and the scale its transform holds (what the slicer shows as Scale), and each part's size and type. It reads only vertices.
+- `mesh scale` scales through transforms: objects through their placement, which the slicer shows as their scale, parts through their own matrix. Meshes and paint stay as they are. An object keeps its footprint's middle and stays on the bed; a part grows about its centre (`--pivot bottom` or `center` changes that), and an object that stood on the bed is put back on it.
+- Without `--target` the whole plate scales as one group, and objects move apart or together with it; `--arrange true` arranges them afterwards. With several targets each is scaled alone; `--together true` scales them as a group.
+- The report lists each target's size before and after, the plate warnings, and a prime tower that had to move.
+- A project whose meshes are in one object file each, numbered as slicecraft and the slicers usually save them, is written without reading its triangles: the meshes are copied as they are, so scaling a 46 MB figure takes about half a second. Plate pictures are then left out until the slicer saves the project. Other files (a CAD 3MF with every mesh in one model, instanced objects) are read and written in full.
+
 ## Paint a figure
 
 `fdm paint` takes a list of ops (`--op JSON`, repeated; `ops` over MCP), applied in order, later over earlier, in one read and one write. Each paint op has `slot` (0 erases) and a selection; everything given must hold:
@@ -86,6 +101,23 @@ slicecraft fdm paint fig.3mf -o painted.3mf \
 - From one view, `depth: visible` paints faces turned towards it (`max_angle`, 89 degrees by default). Four views with `max_angle` about 50 cover a figure all round, each face from the view it faces.
 - `fdm info` of a painted project lists the surface per slot and specks under 1 mm², which cost filament changes.
 
+## Supports
+
+The slicer generates FDM supports; slicecraft decides where:
+
+```text
+slicecraft mesh info fig.3mf                       # overhangs: area and points that start in mid-air
+slicecraft mesh render fig.3mf --view bottom --show overhangs -o o.png
+slicecraft fdm settings fig.3mf -o s.3mf --supports tree --support-angle 30 --interface-slot 2
+slicecraft fdm paint s.3mf -o s2.3mf --op '{"supports": "block", "box": [60,80,0,90,120,40]}'
+slicecraft fdm slice s2.3mf -o fig.gcode           # reports grams of supports, metres per slot
+```
+
+- `--supports` is `off`, `normal`, `tree` (under every overhang), or `normal-manual`, `tree-manual` (only where enforced). One object alone: `fdm edit --set "Fig:enable_support=1"`.
+- `--support-angle` (support_threshold_angle), `--support-on-plate-only`, `--support-slot` and `--interface-slot` (the slot of the layers touching the model).
+- `fdm paint` ops with `supports: enforce | block | none` paint the slicer's support brush with any selection (`seam` likewise paints the seam). `mesh render --show supports` draws it, enforced green and blocked red.
+- `fdm info` warns about objects with overhangs while supports are off, and counts support and seam paint.
+
 In a script, keep the project in memory between calls (`output: "mem:fig"`) and write it once with `fdm_save`: see the scripting guide's [memory page](scripting-api/memory.md).
 
 Export one part, a support blocker for example, with `slicecraft mesh convert project.3mf -o blocker.stl --part 1/2` (`--frame object` for its source file's coordinates). An STL holds printed parts only: with none, `mesh convert` refuses instead of writing an empty file; `--parts all` includes modifiers and blockers.
@@ -98,7 +130,7 @@ Every write renders new plate pictures in slot colours, drops G-code made from t
 slicecraft fdm slice enclosure.3mf -o enclosure.gcode
 ```
 
-Checks the plate first: an object off the bed, or nothing printed, is refused with the objects named, before the slicer runs. Then it runs the installed slicer headless (`SLICECRAFT_SLICER` names the binary if it is not `elegoo-slicer` or `orca-slicer` on `PATH`), adds the 144 x 144 thumbnail the printer shows, and reports print time, layers, filament per slot in grams and metres, filament changes, and the slicer's warnings (floating regions, for example). A refused plate gives the slicer's reason.
+Checks the plate first: an object off the bed, or nothing printed, is refused with the objects named, before the slicer runs. Then it runs the installed slicer headless (`SLICECRAFT_SLICER` names the binary if it is not `elegoo-slicer` or `orca-slicer` on `PATH`), adds the thumbnail the printer shows (144 x 144 on the Centauri Carbon 2; a printer from `slicecraft.yaml` names its own), and reports print time, layers, filament per slot in grams and metres, filament changes, and the slicer's warnings (floating regions, for example). A refused plate gives the slicer's reason.
 
 ## Thumbnails for G-code sliced elsewhere
 

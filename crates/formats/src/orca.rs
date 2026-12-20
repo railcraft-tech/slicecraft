@@ -21,7 +21,7 @@ use slicecraft_domain::scene::PartKind;
 
 use crate::mesh_file::{read_raw, write_package_with};
 use crate::threemf::Compression;
-use crate::threemf::{assign_ids, Layout, Package};
+use crate::threemf::{assign_ids, object_path, Layout, Package, Reuse};
 
 pub const MODEL_SETTINGS: &str = "Metadata/model_settings.config";
 pub const PROJECT_SETTINGS: &str = "Metadata/project_settings.config";
@@ -69,7 +69,94 @@ const PLATE_OWN_KEYS: &[&str] = &[
 ];
 
 pub fn read(path: &Path) -> Result<Project> {
-    let mut package = read_raw(path)?;
+    finish(read_raw(path)?, path)
+}
+
+/// A project read without triangles ([`crate::threemf::read_light`]), to
+/// measure it or to write it back with new transforms.
+#[derive(Debug, Clone)]
+pub struct Shallow {
+    /// Meshes have their vertices only, and colour paint its distinct
+    /// codes: write it only through [`write_reusing`].
+    pub project: Project,
+    /// Each part's triangle count, per object.
+    pub counts: Vec<Vec<usize>>,
+    /// The file's entries to copy as they are. `None` when its meshes are
+    /// not where and as the writer puts them; then read it in full.
+    pub reuse: Option<Reuse>,
+}
+
+/// Whether [`read_shallow`] may find meshes to copy in the 3MF at `path`,
+/// judged from its zip directory alone: object files under `3D/Objects/`,
+/// and every entry stored or deflated. A plain CAD 3MF, with its meshes in
+/// the root model, is read in full at once instead of twice.
+pub fn may_reuse(path: &Path) -> Result<bool> {
+    let file =
+        std::fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file))
+        .with_context(|| format!("{}: not a 3MF: not a zip file", path.display()))?;
+    let mut objects = false;
+    for i in 0..zip.len() {
+        let entry = zip.by_index_raw(i)?;
+        if !matches!(
+            entry.compression(),
+            zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+        ) {
+            return Ok(false);
+        }
+        objects |= entry.name().starts_with("3D/Objects/") && entry.name().ends_with(".model");
+    }
+    Ok(objects)
+}
+
+/// Read a project without its triangles; see [`Shallow`].
+pub fn read_shallow(path: &Path) -> Result<Shallow> {
+    let file =
+        std::fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let light = crate::threemf::read_light(
+        std::io::BufReader::new(file),
+        &[MODEL_SETTINGS, PROJECT_SETTINGS, SLICECRAFT],
+    )
+    .with_context(|| format!("in {}", path.display()))?;
+    let objects = light.package.scene.objects.len();
+    let meshes_in_place = light.root == crate::threemf::MODEL_PATH
+        && assign_ids(&light.package.scene) == light.package.ids
+        && light
+            .files
+            .iter()
+            .enumerate()
+            .all(|(i, files)| files.iter().all(|f| *f == object_path(i)));
+    let reuse = meshes_in_place.then(|| {
+        let mut entries: Vec<String> = (0..objects).map(object_path).collect();
+        entries.extend(
+            light
+                .entries
+                .iter()
+                .filter(|e| {
+                    !(e.ends_with('/')
+                        || *e == "[Content_Types].xml"
+                        || e.ends_with(".rels")
+                        || e.starts_with("3D/") && e.ends_with(".model")
+                        || stale(e)
+                        || [MODEL_SETTINGS, PROJECT_SETTINGS, SLICECRAFT].contains(&e.as_str()))
+                })
+                .cloned(),
+        );
+        Reuse {
+            source: path.to_path_buf(),
+            entries,
+        }
+    });
+    Ok(Shallow {
+        project: finish(light.package, path)?,
+        counts: light.counts,
+        reuse,
+    })
+}
+
+/// The project in `package`: the slicer's names, slots, part types, and
+/// settings applied.
+fn finish(mut package: Package, path: &Path) -> Result<Project> {
     let mut warnings = Vec::new();
     let mut plate_settings = Vec::new();
     if let Some(bytes) = package.attachment(MODEL_SETTINGS) {
@@ -459,6 +546,31 @@ pub fn write(
     application: &str,
     compression: Compression,
 ) -> Result<()> {
+    let package = prepare(project, plate_png, application)?;
+    write_package_with(&package, Layout::Split, path, compression)
+}
+
+/// [`write`] for a [`Shallow`] project: its meshes and other files are
+/// copied from `reuse` as they are, and no plate picture is drawn (the
+/// slicer draws one when it saves).
+pub fn write_reusing(
+    project: &Project,
+    path: &Path,
+    application: &str,
+    compression: Compression,
+    reuse: &Reuse,
+) -> Result<()> {
+    let package = prepare(project, None, application)?;
+    crate::mesh_file::write_reusing(&package, path, compression, reuse)
+}
+
+/// The package [`write`] writes: stale files dropped, slicer metadata
+/// made, the application named.
+fn prepare(
+    project: &Project,
+    plate_png: Option<(Vec<u8>, Vec<u8>)>,
+    application: &str,
+) -> Result<Package> {
     // A copy is cheap: meshes and paint are shared.
     let mut package = project.package.clone();
     package.attachments.retain(|(name, _)| !stale(name));
@@ -501,7 +613,7 @@ pub fn write(
         scene.set_metadata("CreationDate", today.clone());
     }
     scene.set_metadata("ModificationDate", today);
-    write_package_with(&package, Layout::Split, path, compression)
+    Ok(package)
 }
 
 /// Copy the settings of a slicer-saved project into `project`: the project

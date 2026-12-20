@@ -247,6 +247,83 @@ pub fn spread(
     out
 }
 
+/// Points lower than everything around them, at least `above` over
+/// `bottom`: vertices, or flat patches of vertices at one height (the
+/// patch's vertex nearest its centre), with no lower neighbour. Each
+/// starts in mid-air unless solid lies under it.
+#[allow(clippy::needless_range_loop)]
+pub fn minima(vertices: &[[f32; 3]], triangles: &[[u32; 3]], bottom: f64, above: f64) -> Vec<Vec3> {
+    let n = vertices.len();
+    let z = |v: u32| f64::from(vertices[v as usize][2]);
+    let mut lower = vec![false; n];
+    let mut used = vec![false; n];
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            parent[x as usize] = parent[parent[x as usize] as usize];
+            x = parent[x as usize];
+        }
+        x
+    }
+    for tri in triangles {
+        for a in 0..3 {
+            used[tri[a] as usize] = true;
+            for b in 0..3 {
+                if a == b {
+                    continue;
+                }
+                let dz = z(tri[b]) - z(tri[a]);
+                if dz < -1e-6 {
+                    lower[tri[a] as usize] = true;
+                } else if dz.abs() <= 1e-6 {
+                    let (x, y) = (find(&mut parent, tri[a]), find(&mut parent, tri[b]));
+                    parent[x as usize] = y;
+                }
+            }
+        }
+    }
+    let mut patch_lower = vec![false; n];
+    for v in 0..n {
+        if used[v] && lower[v] {
+            let r = find(&mut parent, v as u32) as usize;
+            patch_lower[r] = true;
+        }
+    }
+    let widen = |v: usize| vertices[v].map(f64::from);
+    let mut patches: std::collections::BTreeMap<usize, (Vec3, usize, Vec<usize>)> =
+        Default::default();
+    for v in 0..n {
+        if !used[v] || z(v as u32) - bottom < above {
+            continue;
+        }
+        let r = find(&mut parent, v as u32) as usize;
+        if patch_lower[r] {
+            continue;
+        }
+        let e = patches.entry(r).or_insert(([0.0; 3], 0, Vec::new()));
+        for (s, c) in e.0.iter_mut().zip(widen(v)) {
+            *s += c;
+        }
+        e.1 += 1;
+        e.2.push(v);
+    }
+    // A vertex of the patch, not its mean: the mean of a ring's patch is in
+    // its hole.
+    patches
+        .into_values()
+        .map(|(sum, count, members)| {
+            let mean = sum.map(|c| c / count as f64);
+            let best = members
+                .into_iter()
+                .min_by(|&a, &b| {
+                    length(sub(widen(a), mean)).total_cmp(&length(sub(widen(b), mean)))
+                })
+                .expect("a patch has a vertex");
+            widen(best)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

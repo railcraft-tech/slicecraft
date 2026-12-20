@@ -5,9 +5,10 @@ use std::path::Path;
 use anyhow::Result;
 use clap::Args;
 use serde::Deserialize;
-use slicecraft_domain::printer::{self, PrinterKind};
+use slicecraft_domain::printer::{PrinterKind, Source};
 
 use super::args::OutputFormat;
+use super::load_config;
 use super::output::Outcome;
 
 #[derive(Debug, Clone, Default, Args, Deserialize)]
@@ -30,9 +31,18 @@ pub struct ShowArgs {
     pub format: OutputFormat,
 }
 
-pub fn list(_cwd: &Path, args: &ListArgs) -> Outcome {
-    Outcome::from_result({
-        let all = printer::catalog();
+/// `(slicecraft.yaml)` after a project printer's name.
+fn from(source: Source) -> &'static str {
+    match source {
+        Source::BuiltIn => "",
+        Source::Project => " (slicecraft.yaml)",
+    }
+}
+
+pub fn list(cwd: &Path, args: &ListArgs) -> Outcome {
+    Outcome::from_result((|| -> Result<Outcome> {
+        let config = load_config(cwd)?;
+        let all = config.printers.all();
         Outcome::report(&all, args.format.is_json(), || {
             all.iter()
                 .map(|p| {
@@ -52,18 +62,25 @@ pub fn list(_cwd: &Path, args: &ListArgs) -> Outcome {
                             m.volume[0], m.volume[1], m.volume[2], m.filament_slots
                         ),
                     };
-                    format!("{:<20} {} {} ({kind})\n", p.id, p.vendor, p.model)
+                    format!(
+                        "{:<20} {} {} ({kind}){}\n",
+                        p.id,
+                        p.vendor,
+                        p.model,
+                        from(p.source)
+                    )
                 })
                 .collect()
         })
-    })
+    })())
 }
 
-pub fn show(_cwd: &Path, args: &ShowArgs) -> Outcome {
+pub fn show(cwd: &Path, args: &ShowArgs) -> Outcome {
     Outcome::from_result((|| -> Result<Outcome> {
-        let p = printer::find(&args.id).map_err(anyhow::Error::msg)?;
-        Outcome::report(&p, args.format.is_json(), || {
-            let mut out = format!("{} {} ({})\n", p.vendor, p.model, p.id);
+        let config = load_config(cwd)?;
+        let p = config.printers.find(&args.id).map_err(anyhow::Error::msg)?;
+        Outcome::report(p, args.format.is_json(), || {
+            let mut out = format!("{} {} ({}){}\n", p.vendor, p.model, p.id, from(p.source));
             match &p.kind {
                 PrinterKind::Resin(m) => {
                     let [w, d] = m.plate.size_mm();
@@ -83,16 +100,26 @@ pub fn show(_cwd: &Path, args: &ShowArgs) -> Outcome {
                     ));
                 }
                 PrinterKind::Fdm(m) => out.push_str(&format!(
-                    "FDM printer\nbuild volume {} x {} x {} mm, nozzle {} mm, {} filament slot(s)\nslicer presets: printer \"{}\", process \"{}\", filament \"{}\"\nthumbnails: {}\n",
+                    "FDM printer\nbuild volume {} x {} x {} mm, nozzle {} mm ({} available), {} filament slot(s)\nslicer presets: printer \"{}\", process \"{}\", filament \"{}\"\nthumbnails: {}\nkeep-out areas: {}\n",
                     m.volume[0],
                     m.volume[1],
                     m.volume[2],
                     m.nozzle_diameter,
+                    m.nozzles.iter().map(|n| n.diameter.to_string()).collect::<Vec<_>>().join(", "),
                     m.filament_slots,
                     m.slicer_printer,
                     m.slicer_process,
                     m.slicer_filament,
-                    m.thumbnails.iter().map(|(w, h)| format!("{w}x{h} PNG")).collect::<Vec<_>>().join(", ")
+                    m.thumbnails.iter().map(|(w, h)| format!("{w}x{h} PNG")).collect::<Vec<_>>().join(", "),
+                    if m.keepouts.is_empty() {
+                        "none".to_string()
+                    } else {
+                        m.keepouts
+                            .iter()
+                            .map(|k| format!("{} [{}, {}, {}, {}]", k.name, k.area[0], k.area[1], k.area[2], k.area[3]))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    }
                 )),
             }
             out

@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use slicecraft_application::fdm::check::{self, NamedKeepout};
+use slicecraft_application::config::Config as AppConfig;
+use slicecraft_application::fdm::check;
 use slicecraft_application::fdm::edit::{self as edits, Edit};
 use slicecraft_application::fdm::paint::{
     self as painting, OpKind, OpSpec, Select, ShellPick, ViewSelect, ViewShape,
@@ -110,6 +111,21 @@ pub struct SettingsArgs {
     #[arg(long, num_args = 1..)]
     #[serde(default)]
     pub keep: Vec<String>,
+    /// off, normal, tree, normal-manual, or tree-manual (manual: only where enforced).
+    #[arg(long)]
+    pub supports: Option<String>,
+    /// Supports for overhangs flatter than this many degrees from horizontal.
+    #[arg(long)]
+    pub support_angle: Option<f64>,
+    /// Supports only from the bed, never standing on the model.
+    #[arg(long)]
+    pub support_on_plate_only: Option<bool>,
+    /// The slot supports print with; 0 is the object's own.
+    #[arg(long)]
+    pub support_slot: Option<u32>,
+    /// The slot of the support's top layers that touch the model; 0 is the object's own.
+    #[arg(long)]
+    pub interface_slot: Option<u32>,
     /// human or json.
     #[arg(long, value_enum, default_value_t)]
     #[serde(default)]
@@ -222,6 +238,8 @@ fn parse_op_json(text: &str) -> Result<PaintOp, String> {
 #[serde(deny_unknown_fields)]
 pub struct PaintOp {
     pub slot: Option<u32>,
+    pub supports: Option<String>,
+    pub seam: Option<String>,
     pub object: Option<String>,
     pub z: Option<Vec<f64>>,
     #[serde(rename = "box")]
@@ -292,7 +310,7 @@ pub struct SliceArgs {
     /// Seconds before the slicer is stopped. Defaults to 600.
     #[arg(long)]
     pub timeout: Option<u64>,
-    /// Add the 144 x 144 thumbnail the printer shows. Defaults to true.
+    /// Add the thumbnail the printer shows (144 x 144 on the Centauri Carbon 2). Defaults to true.
     #[arg(long)]
     pub thumbnail: Option<bool>,
     /// human or json.
@@ -309,7 +327,7 @@ pub struct ThumbnailArgs {
     /// STL or 3MF to render.
     #[arg(long)]
     pub model: PathBuf,
-    /// Square side in pixels. Defaults to 144.
+    /// Square side in pixels. Defaults to the FDM printer's thumbnail (slicecraft.yaml's fdm.printer), 144 on the Centauri Carbon 2.
     #[arg(long)]
     pub size: Option<u32>,
 }
@@ -321,7 +339,11 @@ fn key_scope() -> Result<Option<edits::KeyScope>> {
     let Some(slicer) = slicer()? else {
         return Ok(None);
     };
-    let machine = match printer::find(printer::DEFAULT_FDM)
+    // The slicer's key classification, learnt from the stock presets of
+    // the default printer, whichever printer the project is for.
+    let catalog = printer::Catalog::built_in();
+    let machine = match catalog
+        .find(printer::DEFAULT_FDM)
         .map_err(anyhow::Error::msg)?
         .fdm()
     {
@@ -337,10 +359,10 @@ fn key_scope() -> Result<Option<edits::KeyScope>> {
             .map(|p| p.keys().cloned().collect())
             .unwrap_or_default()
     };
-    let mut plate = keys(PresetKind::Machine, nozzle.printer_preset);
-    plate.extend(keys(PresetKind::Filament, machine.slicer_filament));
+    let mut plate = keys(PresetKind::Machine, &nozzle.printer_preset);
+    plate.extend(keys(PresetKind::Filament, &machine.slicer_filament));
     Ok(Some(edits::KeyScope {
-        process: keys(PresetKind::Process, nozzle.process_preset),
+        process: keys(PresetKind::Process, &nozzle.process_preset),
         plate,
     }))
 }
@@ -353,14 +375,49 @@ pub(crate) fn slicer() -> Result<Option<&'static OrcaSlicer>> {
     }
 }
 
-fn fdm_printer(id: Option<&str>, config_id: Option<&str>) -> Result<(Printer, FdmMachine)> {
-    let id = id.or(config_id).unwrap_or(printer::DEFAULT_FDM);
-    let p = printer::find(id).map_err(anyhow::Error::msg)?;
+/// The FDM printer a slicer project was made for, by its `printer_model` or
+/// printer preset: slicecraft.yaml's `fdm.printer` (else the default FDM
+/// printer) when it matches, else a project printer, else a built-in one.
+pub(crate) fn printer_of<'a>(
+    config: &'a AppConfig,
+    printer_model: Option<&str>,
+    printer_preset: Option<&str>,
+) -> Option<&'a Printer> {
+    let chosen = config
+        .fdm
+        .printer
+        .as_deref()
+        .unwrap_or(printer::DEFAULT_FDM);
+    config
+        .printers
+        .by_slicer(printer_model, printer_preset, Some(chosen))
+}
+
+/// The FDM machine a project is for: the printer its settings name, else
+/// slicecraft.yaml's `fdm.printer`, else the default.
+fn project_machine(config: &AppConfig, project: &Project) -> Result<FdmMachine> {
+    match printer_of(
+        config,
+        project.printer_model.as_deref(),
+        project.printer_preset.as_deref(),
+    )
+    .and_then(Printer::fdm)
+    {
+        Some(m) => Ok(m.clone()),
+        None => Ok(fdm_printer(config, None)?.1),
+    }
+}
+
+fn fdm_printer(config: &AppConfig, id: Option<&str>) -> Result<(Printer, FdmMachine)> {
+    let id = id
+        .or(config.fdm.printer.as_deref())
+        .unwrap_or(printer::DEFAULT_FDM);
+    let p = config.printers.find(id).map_err(anyhow::Error::msg)?;
     let m = p
         .fdm()
         .cloned()
         .with_context(|| format!("{id} is not an FDM printer"))?;
-    Ok((p, m))
+    Ok((p.clone(), m))
 }
 
 /// `MATERIAL:COLOR[:PRESET]`.
@@ -411,7 +468,26 @@ pub(crate) fn render_scene(
     renderer: &SoftwareRenderer,
     frame: Option<ViewFrame>,
 ) -> (Preview, ViewFrame) {
-    let pictures = usecase::part_pictures(scene, filaments);
+    render_scene_as(
+        scene,
+        filaments,
+        size,
+        renderer,
+        frame,
+        usecase::Show::Colors,
+    )
+}
+
+/// [`render_scene`] showing support paint, seam paint, or overhangs instead.
+pub(crate) fn render_scene_as(
+    scene: &Scene,
+    filaments: &[Filament],
+    size: u32,
+    renderer: &SoftwareRenderer,
+    frame: Option<ViewFrame>,
+    show: usecase::Show,
+) -> (Preview, ViewFrame) {
+    let pictures = usecase::part_pictures_as(scene, filaments, show);
     let mut items: Vec<Item<'_>> = Vec::new();
     for p in &pictures {
         let o = &scene.objects[p.object];
@@ -483,6 +559,8 @@ pub struct ProjectReport {
     /// fdm_info of a painted project: surface per slot and specks (islands under 1 mm²).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paint_summary: Option<Vec<painting::SlotSummary>>,
+    /// Triangles with support or seam paint, as `[kind, triangles]`: supports enforce, supports block, seam enforce, seam block.
+    pub other_paint: Vec<(String, usize)>,
     /// Whether the project carries `Metadata/project_settings.config`.
     pub has_settings: bool,
     /// Problems to look at before slicing.
@@ -508,25 +586,98 @@ fn shown(settings: &[(String, String)]) -> Vec<Setting> {
         .collect()
 }
 
-fn keepouts(config: Option<&Config>, scene: &Scene) -> Vec<NamedKeepout> {
-    check::cc2_keepouts(config, check::slots_used(scene))
-}
-
 /// Keep the prime tower on free bed; the slicer refuses a plate whose tower
 /// leaves the bed, and only its GUI moves it by itself.
-fn fit_tower(project: &mut Project, machine: &FdmMachine) -> Result<Option<String>> {
+pub(crate) fn fit_tower(project: &mut Project, machine: &FdmMachine) -> Result<Option<String>> {
     let Some(mut config) = orca::config(project)? else {
         return Ok(None);
     };
-    let fixed: Vec<[f64; 4]> = check::cc2_keepouts(None, 0)
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect();
-    let moved = check::fit_prime_tower(&project.package.scene, machine.volume, &fixed, &mut config);
+    let fixed: Vec<[f64; 4]> = machine.keepouts.iter().map(|k| k.area).collect();
+    let moved = check::fit_prime_tower(
+        &project.package.scene.outline(),
+        machine.volume,
+        &fixed,
+        &mut config,
+    );
     if moved.is_some() {
         orca::set_config(project, &config)?;
     }
     Ok(moved)
+}
+
+/// Triangles with support or seam paint, per kind and state.
+fn other_paint_counts(scene: &Scene) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for part in scene.objects.iter().flat_map(|o| &o.parts) {
+        for (name, list) in &part.other_paint {
+            let kind = match name.as_str() {
+                "paint_supports" => "supports",
+                "paint_seam" => "seam",
+                _ => continue,
+            };
+            for (_, code) in list {
+                let mut states = Vec::new();
+                if let Ok(tree) = PaintTree::decode(code) {
+                    tree.states(&mut states);
+                }
+                for s in states {
+                    let label = match s {
+                        painting::ENFORCE => format!("{kind} enforce"),
+                        painting::BLOCK => format!("{kind} block"),
+                        _ => continue,
+                    };
+                    match out.iter_mut().find(|(k, _)| *k == label) {
+                        Some(e) => e.1 += 1,
+                        None => out.push((label, 1)),
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Objects with overhangs while supports are off for them: a warning each.
+fn support_warnings(scene: &Scene, config: Option<&Config>) -> Vec<String> {
+    let get = |k: &str| config.and_then(|c| c.get(k)).map(settings::text);
+    let on = get("enable_support").is_some_and(|v| v == "1" || v == "true");
+    let angle: f64 = get("support_threshold_angle")
+        .and_then(|v| v.parse().ok())
+        .filter(|a: &f64| *a > 0.0)
+        .unwrap_or(30.0);
+    let painted = |o: &Object| {
+        o.parts.iter().any(|p| {
+            p.kind == PartKind::SupportEnforcer
+                || p.other_paint.iter().any(|(n, _)| n == "paint_supports")
+        })
+    };
+    let mut out = Vec::new();
+    for h in slicecraft_application::mesh::overhangs(scene, angle) {
+        let o = &scene.objects[h.object];
+        let own = o
+            .settings
+            .iter()
+            .find(|(k, _)| k == "enable_support")
+            .map(|(_, v)| v == "1" || v == "true");
+        if own.unwrap_or(on) {
+            continue;
+        }
+        if painted(o) {
+            out.push(format!(
+                "[{}] {}: has support paint or enforcer parts, but supports are off: the slicer ignores them; turn supports on (fdm_settings supports normal-manual or tree-manual for only those)",
+                h.object, o.name
+            ));
+            continue;
+        }
+        if h.points > 0 || h.area > 5.0 {
+            out.push(format!(
+                "[{}] {}: {:.0} mm² of overhangs flatter than {angle}° and {} point(s) starting in mid-air, and supports are off: fdm_settings supports, or fdm_paint supports enforce",
+                h.object, o.name, h.area, h.points
+            ));
+        }
+    }
+    out
 }
 
 fn report(project: &Project, machine: &FdmMachine, extra: Vec<String>) -> Result<ProjectReport> {
@@ -551,10 +702,11 @@ fn report(project: &Project, machine: &FdmMachine, extra: Vec<String>) -> Result
     let slots = (!project.filaments.is_empty()).then_some(project.filaments.len());
     let mut warnings = project.warnings.clone();
     warnings.extend(extra);
+    let outline = scene.outline();
     warnings.extend(check::warnings(
-        scene,
+        &outline,
         machine.volume,
-        &keepouts(config.as_ref(), scene),
+        &check::keepouts(machine, config.as_ref(), check::slots_used(&outline)),
         slots,
     ));
     Ok(ProjectReport {
@@ -590,6 +742,7 @@ fn report(project: &Project, machine: &FdmMachine, extra: Vec<String>) -> Result
             .collect(),
         painted,
         paint_summary: None,
+        other_paint: other_paint_counts(scene),
         has_settings: config.is_some(),
         warnings,
         diff: None,
@@ -667,6 +820,9 @@ fn report_text(r: &ProjectReport) -> String {
     }
     for (slot, n) in &r.painted {
         out.push_str(&format!("paint: {n} triangle(s) use slot {slot}\n"));
+    }
+    for (kind, n) in &r.other_paint {
+        out.push_str(&format!("paint: {n} triangle(s) {kind}\n"));
     }
     for a in r.paint_summary.iter().flatten() {
         out.push_str(&format!(
@@ -876,11 +1032,7 @@ fn filament_suffix(machine: &FdmMachine) -> String {
 /// The filament preset for a slot with no preset named: the stock one for
 /// its material on this printer.
 fn stock_filament(slicer: &dyn FdmSlicer, machine: &FdmMachine, material: &str) -> Option<String> {
-    let suffix = machine
-        .slicer_filament
-        .rsplit_once('@')
-        .map_or(String::new(), |(_, s)| format!("@{s}"));
-    let wanted = format!("Elegoo {material} {suffix}");
+    let wanted = stock_filament_name(machine, material);
     if slicer
         .preset(PresetKind::Filament, &wanted)
         .ok()
@@ -890,12 +1042,32 @@ fn stock_filament(slicer: &dyn FdmSlicer, machine: &FdmMachine, material: &str) 
         return Some(wanted);
     }
     slicer
-        .presets(PresetKind::Filament, &suffix)
+        .presets(PresetKind::Filament, &filament_suffix(machine))
         .into_iter()
-        .find(|n| {
-            n.to_ascii_uppercase()
-                .contains(&format!(" {} ", material.to_ascii_uppercase()))
-        })
+        .find(|n| names_material(n, material))
+}
+
+/// The stock filament preset name for `material`: the maker word the
+/// printer's filament presets start with, the material, and their `@`
+/// suffix. `Elegoo PLA @ECC2` and PETG give `Elegoo PETG @ECC2`.
+fn stock_filament_name(machine: &FdmMachine, material: &str) -> String {
+    let vendor = machine
+        .slicer_filament
+        .split_whitespace()
+        .next()
+        .unwrap_or_default();
+    [vendor, material, &filament_suffix(machine)]
+        .iter()
+        .filter(|w| !w.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a preset name has `material` as a whole word.
+fn names_material(name: &str, material: &str) -> bool {
+    name.split_whitespace()
+        .any(|w| w.eq_ignore_ascii_case(material))
 }
 
 /// Where a project's settings come from, and what that changed.
@@ -922,7 +1094,7 @@ fn apply_settings(
         slicer.and_then(|s| s.preset(PresetKind::Filament, name).ok().flatten())
     };
     // Per-filament keys as the installed slicer's own filament preset has them.
-    let known: Vec<String> = lookup(machine.slicer_filament)
+    let known: Vec<String> = lookup(&machine.slicer_filament)
         .map(|p| p.keys().cloned().collect())
         .unwrap_or_default();
     let source;
@@ -959,9 +1131,9 @@ fn apply_settings(
             return Ok(("none".into(), warnings));
         };
         let nozzle = machine.nozzle(choice.nozzle).map_err(anyhow::Error::msg)?;
-        let process_name = choice.process.unwrap_or(nozzle.process_preset);
+        let process_name = choice.process.unwrap_or(&nozzle.process_preset);
         let machine_preset = slicer
-            .preset(PresetKind::Machine, nozzle.printer_preset)?
+            .preset(PresetKind::Machine, &nozzle.printer_preset)?
             .with_context(|| {
                 format!(
                     "the slicer has no printer preset '{}'",
@@ -990,7 +1162,9 @@ fn apply_settings(
             .get("compatible_printers")
             .and_then(|v| v.as_array())
             .is_none_or(|a| {
-                a.is_empty() || a.iter().any(|p| p.as_str() == Some(nozzle.printer_preset))
+                a.is_empty()
+                    || a.iter()
+                        .any(|p| p.as_str() == Some(nozzle.printer_preset.as_str()))
             });
         if !compatible {
             warnings.push(format!(
@@ -1010,7 +1184,7 @@ fn apply_settings(
                         "slot {}: no stock {} preset for this printer; using {}",
                         f.slot, f.material, machine.slicer_filament
                     ));
-                    machine.slicer_filament.to_string()
+                    machine.slicer_filament.clone()
                 })
             };
             let mut name = match &f.preset {
@@ -1128,7 +1302,7 @@ pub(crate) fn write_project(
 
 /// What a written project says made it. The installed slicer refuses
 /// projects that claim a newer version.
-fn application() -> Result<String> {
+pub(crate) fn application() -> Result<String> {
     Ok(slicer()?
         .map(|s| s.application())
         .unwrap_or_else(|| orca::DEFAULT_APPLICATION.to_string()))
@@ -1137,8 +1311,7 @@ fn application() -> Result<String> {
 pub fn project(cwd: &Path, files: &Files, args: &ProjectArgs) -> Outcome {
     Outcome::from_result((|| {
         let config = load_config(cwd)?;
-        let (printer, machine) =
-            fdm_printer(args.printer.as_deref(), config.fdm.printer.as_deref())?;
+        let (printer, machine) = fdm_printer(&config, args.printer.as_deref())?;
         let output = args.output.clone();
         let filaments = if args.filament.is_empty() {
             config.fdm.filaments.clone()
@@ -1216,11 +1389,9 @@ pub fn project(cwd: &Path, files: &Files, args: &ProjectArgs) -> Outcome {
         )?;
         warnings.extend(w);
         if args.arrange.unwrap_or(true) {
-            // Arrange around the purge area only; the tower then finds room.
-            let keep: Vec<[f64; 4]> = keepouts(None, &Scene::default())
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect();
+            // Arrange around the printer's fixed areas only; the tower then
+            // finds room.
+            let keep: Vec<[f64; 4]> = machine.keepouts.iter().map(|k| k.area).collect();
             let missing = usecase::arrange(
                 &mut project.package.scene,
                 [machine.volume[0], machine.volume[1]],
@@ -1245,21 +1416,23 @@ pub fn settings_cmd(cwd: &Path, files: &Files, args: &SettingsArgs) -> Outcome {
         let output = &args.output;
         files.guard(cwd, output, &[&args.input])?;
         let config = load_config(cwd)?;
-        let (_, machine) = fdm_printer(None, config.fdm.printer.as_deref())?;
         let mut project = files.project(cwd, &args.input)?;
+        let machine = project_machine(&config, &project)?;
         let filaments = if args.filament.is_empty() {
             project.filaments.clone()
         } else {
             parse_filaments(&args.filament)?
         };
+        let support_set = support_settings(args, slots_of(&config, &project))?;
         if args.template.is_none()
             && args.nozzle.is_none()
             && args.process.is_none()
             && args.filament.is_empty()
             && args.set.is_empty()
             && args.keep.is_empty()
+            && support_set.is_empty()
         {
-            bail!("say what changes: template, nozzle, process, filament, or set");
+            bail!("say what changes: template, nozzle, process, filament, set, or supports");
         }
         let template = args.template.as_ref().map(|t| place(cwd, t));
         if let Some(t) = &template {
@@ -1302,10 +1475,11 @@ pub fn settings_cmd(cwd: &Path, files: &Files, args: &SettingsArgs) -> Outcome {
             }
             orca::set_config(&mut project, &config)?;
         }
-        if !args.set.is_empty() {
+        if !args.set.is_empty() || !support_set.is_empty() {
             let mut config = orca::config(&project)?
                 .context("the project has no settings to change: give a template or nozzle too")?;
-            for pair in &args.set {
+            // The support shorthand first, so set can still override it.
+            for pair in support_set.iter().chain(&args.set) {
                 warnings.extend(set_setting(&mut config, pair)?);
             }
             orca::set_config(&mut project, &config)?;
@@ -1319,6 +1493,49 @@ pub fn settings_cmd(cwd: &Path, files: &Files, args: &SettingsArgs) -> Outcome {
         let note = files.write(cwd, project, output, Compression::Normal)?;
         deliver(&r, args.format.is_json(), &note)
     })())
+}
+
+/// The settings `supports`, `support_angle`, `support_on_plate_only`,
+/// `support_slot`, and `interface_slot` stand for, as `KEY=VALUE`.
+fn support_settings(args: &SettingsArgs, slots: u32) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    if let Some(kind) = &args.supports {
+        let (enable, kind) = match kind.as_str() {
+            "off" => ("0", None),
+            "normal" => ("1", Some("normal(auto)")),
+            "tree" => ("1", Some("tree(auto)")),
+            "normal-manual" => ("1", Some("normal(manual)")),
+            "tree-manual" => ("1", Some("tree(manual)")),
+            other => {
+                bail!("supports '{other}': use off, normal, tree, normal-manual, or tree-manual")
+            }
+        };
+        out.push(format!("enable_support={enable}"));
+        if let Some(kind) = kind {
+            out.push(format!("support_type={kind}"));
+        }
+    }
+    if let Some(a) = args.support_angle {
+        if !(0.0..=90.0).contains(&a) {
+            bail!("support_angle {a}: give 0 to 90 degrees");
+        }
+        out.push(format!("support_threshold_angle={}", a.round()));
+    }
+    if let Some(only) = args.support_on_plate_only {
+        out.push(format!("support_on_build_plate_only={}", u8::from(only)));
+    }
+    for (key, slot) in [
+        ("support_filament", args.support_slot),
+        ("support_interface_filament", args.interface_slot),
+    ] {
+        if let Some(slot) = slot {
+            if slot > slots {
+                bail!("{key}: slot {slot} is outside 0..{slots}");
+            }
+            out.push(format!("{key}={slot}"));
+        }
+    }
+    Ok(out)
 }
 
 /// `KEY=VALUE` on a project config. A list keeps its form: comma-separated
@@ -1349,19 +1566,22 @@ fn set_setting(config: &mut Config, pair: &str) -> Result<Option<String>> {
     Ok(warning)
 }
 
-fn fdm_machine(cwd: &Path) -> Result<FdmMachine> {
-    let config = load_config(cwd)?;
-    Ok(fdm_printer(None, config.fdm.printer.as_deref())?.1)
+/// [`project_machine`] with slicecraft.yaml from `cwd`.
+fn fdm_machine(cwd: &Path, project: &Project) -> Result<FdmMachine> {
+    project_machine(&load_config(cwd)?, project)
 }
 
 pub fn info(cwd: &Path, files: &Files, args: &InfoArgs) -> Outcome {
     Outcome::from_result((|| {
-        let machine = fdm_machine(cwd)?;
         let project = files.project(cwd, &args.input)?;
+        let machine = fdm_machine(cwd, &project)?;
         let mut r = report(&project, &machine, Vec::new())?;
         if !r.painted.is_empty() {
             r.paint_summary = Some(painting::paint_summary(&project.package.scene));
         }
+        let config = orca::config(&project)?;
+        r.warnings
+            .extend(support_warnings(&project.package.scene, config.as_ref()));
         if let Some(other) = &args.diff {
             let other = files.project(cwd, other)?;
             let a = orca::config(&project)?.unwrap_or_default();
@@ -1374,33 +1594,31 @@ pub fn info(cwd: &Path, files: &Files, args: &InfoArgs) -> Outcome {
 
 /// Slots a project can use: its filaments, or the printer's slots when it
 /// does not name its filaments.
-fn slots_of(project: &Project) -> u32 {
+fn slots_of(config: &AppConfig, project: &Project) -> u32 {
     if !project.filaments.is_empty() {
         return project.filaments.len() as u32;
     }
-    printer::catalog()
-        .iter()
-        .filter_map(|p| p.fdm())
-        .find(|m| {
-            project.printer_model.as_deref() == Some(m.slicer_model)
-                || m.nozzles
-                    .iter()
-                    .any(|n| project.printer_preset.as_deref() == Some(n.printer_preset))
-        })
-        .map_or(16, |m| m.filament_slots)
+    printer_of(
+        config,
+        project.printer_model.as_deref(),
+        project.printer_preset.as_deref(),
+    )
+    .and_then(Printer::fdm)
+    .map_or(16, |m| m.filament_slots)
 }
 
 pub fn assign(cwd: &Path, files: &Files, args: &AssignArgs) -> Outcome {
     Outcome::from_result((|| {
         files.guard(cwd, &args.output, &[&args.input])?;
         let mut project = files.project(cwd, &args.input)?;
-        let slots = slots_of(&project);
+        let slots = slots_of(&load_config(cwd)?, &project);
         let mut done = String::new();
         for spec in &args.assign {
             done.push_str(&usecase::assign(&mut project.package.scene, spec, slots)?);
             done.push('\n');
         }
-        if let Some(moved) = fit_tower(&mut project, &fdm_machine(cwd)?)? {
+        let machine = fdm_machine(cwd, &project)?;
+        if let Some(moved) = fit_tower(&mut project, &machine)? {
             done.push_str(&format!("warning: {moved}\n"));
         }
         let note = files.write(cwd, project, &args.output, Compression::Normal)?;
@@ -1423,9 +1641,9 @@ pub fn edit(cwd: &Path, files: &Files, args: &EditArgs) -> Outcome {
     Outcome::from_result((|| {
         let output = &args.output;
         files.guard(cwd, output, &[&args.input])?;
-        let machine = fdm_machine(cwd)?;
         let frame = edits::Frame::parse(args.frame.as_deref().unwrap_or("object"))?;
         let mut project = files.project(cwd, &args.input)?;
+        let machine = fdm_machine(cwd, &project)?;
         // Renames first: later targets may use the new names or the old ones
         // (a rename moves nothing, so indices stay).
         let renames: Vec<Edit> = args
@@ -1547,6 +1765,8 @@ pub(crate) fn paint_ops(
             .transpose()?;
         list.push(PaintOp {
             slot: Some(args.slot.context("give slot with z, box, or facing")?),
+            supports: None,
+            seam: None,
             object: None,
             z,
             boxed,
@@ -1578,7 +1798,7 @@ pub(crate) fn paint_ops(
     if list.is_empty() {
         bail!("say what to paint: slot with z, box, or facing, or ops");
     }
-    let slots = slots_of(project).min(slicecraft_domain::fdm::paint::MAX_STATE);
+    let slots = slots_of(&load_config(cwd)?, project).min(slicecraft_domain::fdm::paint::MAX_STATE);
     let scene = &project.package.scene;
     let mut out = Vec::new();
     for (i, op) in list.iter().enumerate() {
@@ -1716,11 +1936,73 @@ fn op_specs(
         || op.depth.is_some()
         || op.depth_range.is_some()
         || op.max_angle.is_some();
+    // Support or seam paint instead of a slot.
+    let other = match (&op.supports, &op.seam) {
+        (Some(_), Some(_)) => bail!("give supports or seam, not both"),
+        (Some(v), None) => Some((painting::Layer::Supports, v.as_str())),
+        (None, Some(v)) => Some((painting::Layer::Seam, v.as_str())),
+        (None, None) => None,
+    };
+    let layer = other.map_or(painting::Layer::Color, |(l, _)| l);
     let spec = |kind: OpKind| OpSpec {
         objects: objects.clone(),
+        layer,
         kind,
         subdivide: op.subdivide,
     };
+    if let Some((layer, value)) = other {
+        if op.slot.is_some()
+            || op.despeckle.is_some()
+            || op.grow.is_some()
+            || op.shrink.is_some()
+            || op.image.is_some()
+            || !select.only.is_empty()
+            || !select.except.is_empty()
+        {
+            bail!(
+                "{} paint takes a selection only: no slot, image, only, except, despeckle, grow, or shrink",
+                layer.name()
+            );
+        }
+        let state = match value {
+            "enforce" => painting::ENFORCE,
+            "block" => painting::BLOCK,
+            "none" => 0,
+            other => bail!("{}: '{other}': use enforce, block, or none", layer.name()),
+        };
+        if wants_view {
+            let shape = match &op.polygon {
+                None => ViewShape::Everything,
+                Some(points) => {
+                    let frame = frame(0, 0)?;
+                    ViewShape::Polygon(
+                        points
+                            .iter()
+                            .map(|p| {
+                                let [x, y] = exact::<2>(p, "a polygon point")?;
+                                Ok(match &frame {
+                                    Some(f) => f.to_view(x, y),
+                                    None => [x, y],
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?,
+                    )
+                }
+            };
+            select.view = Some(view_select(shape)?);
+        }
+        // `none` alone clears the whole layer.
+        if select.is_empty() && state != 0 {
+            bail!(
+                "say where to paint {}: facing, z, box, a solid, view, shell, or fill",
+                layer.name()
+            );
+        }
+        return Ok(vec![spec(OpKind::Paint {
+            slot: state,
+            select,
+        })]);
+    }
     if let Some(area) = op.despeckle {
         if op.slot.is_some() || !select.is_empty() || wants_view {
             bail!("despeckle takes only object");
@@ -1852,9 +2134,9 @@ fn paint_text(r: &PaintReport) -> String {
     let mut out = String::new();
     for o in &r.ops {
         out.push_str(&format!(
-            "op {}{}: {} triangle(s) painted whole, {} split at the edge, {:.1} mm² changed{}\n",
+            "op {} {}: {} triangle(s) painted whole, {} split at the edge, {:.1} mm² changed{}\n",
             o.op,
-            o.slot.map_or(String::new(), |s| format!(" slot {s}")),
+            o.painted,
             o.whole,
             o.split,
             o.area,
@@ -1886,7 +2168,8 @@ pub fn paint(cwd: &Path, files: &Files, args: &PaintArgs) -> Outcome {
         if r.ops.iter().all(|o| o.whole + o.split == 0) {
             bail!("nothing changed: no triangle matched, or they already had those slots");
         }
-        if let Some(m) = fit_tower(&mut project, &fdm_machine(cwd)?)? {
+        let machine = fdm_machine(cwd, &project)?;
+        if let Some(m) = fit_tower(&mut project, &machine)? {
             r.warnings.push(m);
         }
         let note = files.write(cwd, project, &args.output, Compression::Normal)?;
@@ -1963,8 +2246,8 @@ pub fn slice(cwd: &Path, files: &Files, args: &SliceArgs) -> Outcome {
             bail!("{shown} has no slicer settings: give it settings with fdm_settings (a template or nozzle) first");
         }
         // The slicer refuses such a plate without naming the object.
-        let machine = fdm_machine(cwd)?;
-        let blocking = check::blocking(&project.package.scene, machine.volume);
+        let machine = fdm_machine(cwd, &project)?;
+        let blocking = check::blocking(&project.package.scene.outline(), machine.volume);
         if !blocking.is_empty() {
             bail!(
                 "the plate cannot be sliced:\n{}\nArrange it (fdm_project with arrange) or move the objects with mesh_transform.",
@@ -2031,7 +2314,7 @@ pub fn slice(cwd: &Path, files: &Files, args: &SliceArgs) -> Outcome {
             let (picture, _) = render_scene(
                 &project.package.scene,
                 &project.filaments,
-                144,
+                machine.thumbnail().0,
                 &SoftwareRenderer::default(),
                 None,
             );
@@ -2042,7 +2325,7 @@ pub fn slice(cwd: &Path, files: &Files, args: &SliceArgs) -> Outcome {
                 File::create(&output)
                     .with_context(|| format!("cannot write {}", output.display()))?,
             );
-            usecase::add_thumbnail(reader, out, &png, (144, 144))?;
+            usecase::add_thumbnail(reader, out, &png, machine.thumbnail())?;
         } else {
             std::fs::copy(source, &output)
                 .with_context(|| format!("cannot write {}", output.display()))?;
@@ -2051,6 +2334,7 @@ pub fn slice(cwd: &Path, files: &Files, args: &SliceArgs) -> Outcome {
         for line in BufReader::new(File::open(&output)?).lines() {
             summary.line(&line?);
         }
+        summary.finish();
         let slots = project
             .filaments
             .iter()
@@ -2102,6 +2386,16 @@ fn slice_text(r: &SliceReport) -> String {
                 .map_or(String::new(), |p| format!(" ({p})"))
         ));
     }
+    if let Some(g) = s.support_g.filter(|g| *g > 0.0) {
+        let slots: Vec<String> = s
+            .support_mm
+            .iter()
+            .enumerate()
+            .filter(|(_, mm)| **mm > 0.0)
+            .map(|(i, mm)| format!("slot {} {:.2} m", i + 1, mm / 1000.0))
+            .collect();
+        out.push_str(&format!("  supports {g:.2} g ({})\n", slots.join(", ")));
+    }
     if let Some(g) = s.total_g {
         out.push_str(&format!(
             "  total {g:.2} g{}\n",
@@ -2118,8 +2412,12 @@ fn slice_text(r: &SliceReport) -> String {
 pub fn thumbnail(cwd: &Path, files: &Files, args: &ThumbnailArgs) -> Outcome {
     Outcome::from_result((|| {
         let gcode = place(cwd, &args.gcode);
-        let size = args.size.unwrap_or(144).clamp(16, 512);
         let project = files.project(cwd, &args.model)?;
+        let size = match args.size {
+            Some(size) => size,
+            None => fdm_machine(cwd, &project)?.thumbnail().0,
+        }
+        .clamp(16, 512);
         let (picture, _) = render_scene(
             &project.package.scene,
             &project.filaments,
@@ -2149,6 +2447,23 @@ pub fn thumbnail(cwd: &Path, files: &Files, args: &ThumbnailArgs) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_filament_names_follow_the_printers_presets() {
+        let catalog = printer::Catalog::built_in();
+        let mut m = catalog
+            .find("centauri-carbon-2")
+            .unwrap()
+            .fdm()
+            .unwrap()
+            .clone();
+        assert_eq!(stock_filament_name(&m, "PETG"), "Elegoo PETG @ECC2");
+        m.slicer_filament = "Generic PLA".into();
+        assert_eq!(stock_filament_name(&m, "PETG"), "Generic PETG");
+        assert!(names_material("Generic PETG", "petg"));
+        assert!(names_material("Elegoo PETG Pro @ECC2", "PETG"));
+        assert!(!names_material("Elegoo PLA-CF @ECC2", "PLA"));
+    }
 
     #[test]
     fn filament_specs_take_a_preset() {

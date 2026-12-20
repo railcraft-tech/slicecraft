@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use slicecraft_application::ports::ResinFiles;
-use slicecraft_domain::printer::{saturn4_ultra_16k, ResinFormat};
+use slicecraft_domain::printer::{self, ResinFormat};
 use slicecraft_domain::resin::{
     Plate, Preview, PrintPlan, ResinSettings, Runs, SliceJob, SliceSummary,
 };
@@ -35,7 +35,10 @@ fn job(plate: Plate, settings: ResinSettings) -> SliceJob {
 
 #[test]
 fn both_formats_write_what_they_read() {
-    let machine = saturn4_ultra_16k();
+    let machine = printer::Catalog::built_in()
+        .find("saturn4-ultra-16k")
+        .unwrap()
+        .clone();
     let plate = machine.resin().unwrap().plate;
     let mut settings = machine.resin().unwrap().defaults.clone();
     // Bottom waits differ from the normal ones and must survive both formats.
@@ -111,7 +114,10 @@ fn both_formats_write_what_they_read() {
 #[test]
 fn a_damaged_header_is_an_error_not_a_crash() {
     let path = temp("damaged.goo");
-    let machine = saturn4_ultra_16k();
+    let machine = printer::Catalog::built_in()
+        .find("saturn4-ultra-16k")
+        .unwrap()
+        .clone();
     let plate = machine.resin().unwrap().plate;
     let job = job(plate, machine.resin().unwrap().defaults.clone());
     let store = ResinFileStore;

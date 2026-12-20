@@ -1,7 +1,8 @@
 //! What is wrong with a plate before the slicer says so.
 
 use slicecraft_domain::geometry::Bounds;
-use slicecraft_domain::scene::Scene;
+use slicecraft_domain::printer::FdmMachine;
+use slicecraft_domain::scene::Outline;
 
 use super::settings::Config;
 use super::Keepout;
@@ -52,27 +53,16 @@ fn tower_size(config: &Config, slots_used: usize) -> (f64, f64) {
 
 /// Slots an object prints with: its parts' slots and its paint.
 pub fn object_slots(o: &slicecraft_domain::scene::Object) -> Vec<u32> {
-    let mut used: Vec<u32> = (0..o.parts.len())
-        .filter(|&k| o.parts[k].kind.is_solid())
-        .map(|k| o.part_slot(k))
-        .collect();
-    for part in o.parts.iter().filter(|p| p.kind.is_solid()) {
-        for (_, code) in part.paint.iter() {
-            if let Ok(tree) = slicecraft_domain::fdm::paint::PaintTree::decode(code) {
-                let mut states = Vec::new();
-                tree.states(&mut states);
-                used.extend(states.into_iter().filter(|s| *s > 0));
-            }
-        }
-    }
-    used.sort_unstable();
-    used.dedup();
-    used
+    o.printed_slots()
 }
 
-/// Slots any part of `scene` prints with, paint included.
-pub fn slots_used(scene: &Scene) -> usize {
-    let mut used: Vec<u32> = scene.objects.iter().flat_map(object_slots).collect();
+/// Slots any part of the plate prints with, paint included.
+pub fn slots_used(outline: &Outline) -> usize {
+    let mut used: Vec<u32> = outline
+        .objects
+        .iter()
+        .flat_map(|o| o.slots.iter().copied())
+        .collect();
     used.sort_unstable();
     used.dedup();
     used.len()
@@ -81,15 +71,15 @@ pub fn slots_used(scene: &Scene) -> usize {
 /// Move the prime tower to free bed when where `config` puts it is off the
 /// bed, on an object, or on `fixed` (the purge area). Returns what moved.
 pub fn fit_prime_tower(
-    scene: &Scene,
+    outline: &Outline,
     bed: [f64; 3],
     fixed: &[Keepout],
     config: &mut Config,
 ) -> Option<String> {
-    let used = slots_used(scene);
+    let used = slots_used(outline);
     let tower = prime_tower(config, used)?;
     let margin = 5.0;
-    let objects: Vec<Keepout> = scene
+    let objects: Vec<Keepout> = outline
         .objects
         .iter()
         .map(|o| o.bounds())
@@ -149,13 +139,19 @@ pub fn fit_prime_tower(
     ))
 }
 
-/// The Centauri Carbon 2's purge and wiper area, and the prime tower where
-/// the project settings put it (or where the stock settings do).
-pub fn cc2_keepouts(config: Option<&Config>, slots_used: usize) -> Vec<NamedKeepout> {
-    let mut out = vec![(
-        [246.0, 0.0, 256.0, 20.0],
-        "the purge and wiper area".to_string(),
-    )];
+/// The printer's fixed bed areas (such as a purge and wiper area), and the
+/// prime tower where the project settings put it (or where the stock
+/// settings do).
+pub fn keepouts(
+    machine: &FdmMachine,
+    config: Option<&Config>,
+    slots_used: usize,
+) -> Vec<NamedKeepout> {
+    let mut out: Vec<NamedKeepout> = machine
+        .keepouts
+        .iter()
+        .map(|k| (k.area, k.name.clone()))
+        .collect();
     let stock = Config::new();
     if let Some(tower) = prime_tower(config.unwrap_or(&stock), slots_used) {
         out.push((tower, "the prime tower".to_string()));
@@ -174,10 +170,10 @@ fn rect(b: &Bounds) -> Keepout {
 /// Problems that make the slicer refuse the plate, without saying which
 /// object: a printed part off the bed or taller than the printer, or nothing
 /// printed at all.
-pub fn blocking(scene: &Scene, bed: [f64; 3]) -> Vec<String> {
+pub fn blocking(outline: &Outline, bed: [f64; 3]) -> Vec<String> {
     let mut out = Vec::new();
     let mut printed = 0;
-    for (i, o) in scene.objects.iter().enumerate() {
+    for (i, o) in outline.objects.iter().enumerate() {
         let b = o.bounds();
         if b.is_empty() || o.unprintable {
             continue;
@@ -216,14 +212,14 @@ pub fn blocking(scene: &Scene, bed: [f64; 3]) -> Vec<String> {
 /// the bed, overlapping each other, with nothing to print, or on a slot the
 /// project has no filament for.
 pub fn warnings(
-    scene: &Scene,
+    outline: &Outline,
     bed: [f64; 3],
     keepouts: &[NamedKeepout],
     slots: Option<usize>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    let boxes: Vec<Bounds> = scene.objects.iter().map(|o| o.bounds()).collect();
-    for (i, (o, b)) in scene.objects.iter().zip(&boxes).enumerate() {
+    let boxes: Vec<Bounds> = outline.objects.iter().map(|o| o.bounds()).collect();
+    for (i, (o, b)) in outline.objects.iter().zip(&boxes).enumerate() {
         let name = format!("[{i}] {}", o.name);
         if b.is_empty() {
             out.push(format!(
@@ -264,12 +260,12 @@ pub fn warnings(
             if !other.is_empty() && overlaps(&rect(b), &rect(other)) {
                 out.push(format!(
                     "{name} and [{j}] {} overlap on the bed (their outlines' boxes). Co-registered meshes belong in one object as parts",
-                    scene.objects[j].name
+                    outline.objects[j].name
                 ));
             }
         }
         if let Some(n) = slots {
-            for s in object_slots(o).into_iter().filter(|s| *s as usize > n) {
+            for s in o.slots.iter().copied().filter(|s| *s as usize > n) {
                 out.push(format!(
                     "{name} uses slot {s} but the project has {n} filament(s); the slicer puts it on slot 1"
                 ));
@@ -284,7 +280,17 @@ mod tests {
     use super::*;
     use slicecraft_domain::geometry::Transform;
     use slicecraft_domain::mesh::Mesh;
-    use slicecraft_domain::scene::{Object, Part, PartKind};
+    use slicecraft_domain::scene::{Object, Part, PartKind, Scene};
+
+    fn cc2() -> FdmMachine {
+        let catalog = slicecraft_domain::printer::Catalog::built_in();
+        catalog
+            .find("centauri-carbon-2")
+            .unwrap()
+            .fdm()
+            .unwrap()
+            .clone()
+    }
 
     #[test]
     fn plate_problems_are_found() {
@@ -304,9 +310,9 @@ mod tests {
             ..Scene::default()
         };
         let w = warnings(
-            &scene,
+            &scene.outline(),
             [256.0, 256.0, 256.0],
-            &cc2_keepouts(None, 1),
+            &keepouts(&cc2(), None, 1),
             Some(4),
         );
         let has = |s: &str| w.iter().any(|x| x.contains(s));
@@ -331,7 +337,7 @@ mod tests {
             objects: vec![off, ok],
             ..Scene::default()
         };
-        let b = blocking(&scene, [256.0; 3]);
+        let b = blocking(&scene.outline(), [256.0; 3]);
         assert_eq!(b.len(), 1, "{b:?}");
         assert!(b[0].starts_with("[0] Pokrywa spans X -70.0..203.0"));
         let mut only_blocker = Object::from_mesh("b", Mesh::cuboid([1.0; 3], [2.0; 3]));
@@ -340,7 +346,9 @@ mod tests {
             objects: vec![only_blocker],
             ..Scene::default()
         };
-        assert!(blocking(&empty, [256.0; 3])[0].starts_with("nothing on the plate prints"));
+        assert!(
+            blocking(&empty.outline(), [256.0; 3])[0].starts_with("nothing on the plate prints")
+        );
     }
 
     #[test]
@@ -364,9 +372,9 @@ mod tests {
             objects: vec![a, b, c, d],
             ..Scene::default()
         };
-        assert_eq!(slots_used(&scene), 4);
+        assert_eq!(slots_used(&scene.outline()), 4);
         let moved = fit_prime_tower(
-            &scene,
+            &scene.outline(),
             [256.0; 3],
             &[[246.0, 0.0, 256.0, 20.0]],
             &mut config,
@@ -375,11 +383,11 @@ mod tests {
         assert!(moved.starts_with("moved the prime tower"), "{moved}");
         let t = prime_tower(&config, 4).unwrap();
         assert!(t[3] <= 256.0 && t[1] >= 0.0, "{t:?}");
-        assert!(fit_prime_tower(&scene, [256.0; 3], &[], &mut config).is_none());
+        assert!(fit_prime_tower(&scene.outline(), [256.0; 3], &[], &mut config).is_none());
         let single = Scene {
             objects: vec![scene.objects[0].clone()],
             ..Scene::default()
         };
-        assert!(prime_tower(&config, slots_used(&single)).is_none());
+        assert!(prime_tower(&config, slots_used(&single.outline())).is_none());
     }
 }

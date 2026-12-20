@@ -12,6 +12,7 @@ pub mod geometry;
 pub mod mesh;
 pub mod printer;
 pub mod resin;
+pub mod resize;
 pub mod scene;
 pub mod units;
 pub mod view;

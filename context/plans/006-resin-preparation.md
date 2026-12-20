@@ -8,7 +8,7 @@ Planned. What a resin slicer does before slicing, so an agent can take a bare mo
 - `mesh overhangs`: triangles facing down beyond an angle, grouped into regions, with lowest points (local minima) that need a support.
 - `mesh orient`: score candidate orientations by projected area, overhang area, height, and suction cups (closed cavities open to the plate), and suggest the best.
 
-## Supports
+## Supports (done in 011)
 
 - Tree supports from the local minima and overhang regions: tips on the model, branches merging downward at a set angle, trunks to a raft. Output as extra mesh parts, so `resin slice` and `mesh render` see them.
 - Raft and anti-aliasing of the first layers.

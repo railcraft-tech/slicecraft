@@ -32,6 +32,57 @@ pub fn widen(p: [f32; 3]) -> Vec3 {
     [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]
 }
 
+/// Distance from `p` to the triangle `t`.
+pub fn point_triangle_distance(p: Vec3, t: &[Vec3; 3]) -> f64 {
+    length(sub(p, closest_on_triangle(p, t)))
+}
+
+/// The point of triangle `t` nearest `p`.
+pub fn closest_on_triangle(p: Vec3, t: &[Vec3; 3]) -> Vec3 {
+    // Ericson, Real-Time Collision Detection, 5.1.5.
+    let (a, b, c) = (t[0], t[1], t[2]);
+    let ab = sub(b, a);
+    let ac = sub(c, a);
+    let ap = sub(p, a);
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    let lerp = |o: Vec3, d: Vec3, s: f64| [o[0] + d[0] * s, o[1] + d[1] * s, o[2] + d[2] * s];
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub(p, b);
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return lerp(a, ab, d1 / (d1 - d3));
+    }
+    let cp = sub(p, c);
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return lerp(a, ac, d2 / (d2 - d6));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        return lerp(b, sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let (v, w) = (vb * denom, vc * denom);
+    [
+        a[0] + ab[0] * v + ac[0] * w,
+        a[1] + ab[1] * v + ac[1] * w,
+        a[2] + ab[2] * v + ac[2] * w,
+    ]
+}
+
 /// An axis-aligned box. An empty box has `min > max`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Bounds {
@@ -86,6 +137,27 @@ impl Bounds {
             (self.min[1] + self.max[1]) / 2.0,
             (self.min[2] + self.max[2]) / 2.0,
         ]
+    }
+
+    /// The box around the eight corners after `t`. Exact for the points
+    /// inside when `t` is axis-aligned ([`Transform::is_axis_aligned`]),
+    /// a box around them otherwise.
+    pub fn transformed(&self, t: &Transform) -> Bounds {
+        let mut out = Bounds::EMPTY;
+        if self.is_empty() {
+            return out;
+        }
+        for corner in 0..8 {
+            let pick = |axis: usize| {
+                if corner >> axis & 1 == 0 {
+                    self.min[axis]
+                } else {
+                    self.max[axis]
+                }
+            };
+            out.add(t.apply([pick(0), pick(1), pick(2)]));
+        }
+        out
     }
 }
 
@@ -211,6 +283,30 @@ impl Transform {
         self == &Self::IDENTITY
     }
 
+    /// `factors` along X, Y, Z about `point`, which stays where it is.
+    pub fn scale_about(point: Vec3, factors: Vec3) -> Self {
+        Self::translation([-point[0], -point[1], -point[2]])
+            .then(&Self::scale(factors))
+            .then(&Self::translation(point))
+    }
+
+    /// The scale along each axis of the object: the length of each row of
+    /// the linear part, what a slicer shows as the object's scale.
+    pub fn axis_scales(&self) -> Vec3 {
+        [0, 1, 2].map(|r| length(self.m[r]))
+    }
+
+    /// Whether each row of the linear part has one non-zero entry: the
+    /// transform maps axis-aligned boxes onto axis-aligned boxes (scales,
+    /// mirrors, quarter turns, moves).
+    pub fn is_axis_aligned(&self) -> bool {
+        (0..3).all(|r| {
+            let row = self.m[r];
+            let big = row.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+            row.iter().filter(|v| v.abs() > big * 1e-12).count() == 1
+        })
+    }
+
     /// The 3MF attribute text: twelve numbers, row by row.
     pub fn to_3mf(&self) -> String {
         self.m
@@ -277,6 +373,30 @@ mod tests {
         let back = t.then(&t.inverse().unwrap()).apply([1.0, 2.0, 3.0]);
         assert!(close(back, [1.0, 2.0, 3.0]), "{back:?}");
         assert!(Transform::scale([0.0, 1.0, 1.0]).inverse().is_none());
+    }
+
+    #[test]
+    fn scaling_about_a_point_keeps_it_and_boxes_follow() {
+        let s = Transform::scale_about([10.0, 20.0, 0.0], [2.0, 2.0, 2.0]);
+        assert!(close(s.apply([10.0, 20.0, 0.0]), [10.0, 20.0, 0.0]));
+        assert!(close(s.apply([11.0, 20.0, 1.0]), [12.0, 20.0, 2.0]));
+        assert!(s.is_axis_aligned());
+        let b = Bounds {
+            min: [9.0, 19.0, 0.0],
+            max: [11.0, 21.0, 3.0],
+        };
+        assert_eq!(
+            b.transformed(&s),
+            Bounds {
+                min: [8.0, 18.0, 0.0],
+                max: [12.0, 22.0, 6.0]
+            }
+        );
+        let t = Transform::rotation_deg([0.0, 0.0, 30.0]).then(&Transform::scale([1.5; 3]));
+        assert!(!t.is_axis_aligned());
+        assert!(close(t.axis_scales(), [1.5; 3]));
+        assert!(Transform::rotation_deg([0.0, 0.0, 90.0]).is_axis_aligned());
+        assert!(Bounds::EMPTY.transformed(&t).is_empty());
     }
 
     #[test]

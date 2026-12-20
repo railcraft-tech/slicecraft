@@ -1,6 +1,6 @@
 # Memory projects
 
-Inside a run, a path written `mem:NAME` is a project the run holds in memory instead of a file. Every tool that reads a project or a mesh (`fdm_info`, `fdm_paint`, `fdm_assign`, `fdm_edit`, `fdm_settings`, `fdm_project` inputs, `fdm_slice`, `fdm_thumbnail`, `mesh_info`, `mesh_render`, `mesh_transform`, `mesh_convert`, `resin_slice`) takes one as `input`, and every tool that writes a project takes one as `output`.
+Inside a run, a path written `mem:NAME` is a project the run holds in memory instead of a file. Every tool that reads a project or a mesh (`fdm_info`, `fdm_paint`, `fdm_assign`, `fdm_edit`, `fdm_settings`, `fdm_project` inputs, `fdm_slice`, `fdm_thumbnail`, `mesh_info`, `mesh_size`, `mesh_render`, `mesh_transform`, `mesh_scale`, `mesh_convert`, `resin_slice`) takes one as `input`, and every tool that writes a project takes one as `output`.
 
 A memory write keeps the project as the tool left it: no plate pictures, no XML, no zip. Reading it back costs nothing. On a 4.7-million-triangle figure a tool call on a file spends about 30 s reading and writing; on a memory project it spends only its own work.
 

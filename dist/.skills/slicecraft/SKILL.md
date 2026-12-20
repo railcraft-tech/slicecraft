@@ -7,14 +7,17 @@ description: Prepare 3D prints with the slicecraft MCP tools. Use when the user 
 
 Every tool takes `cwd`, an absolute directory; other paths are relative to it. Tools never change their input: give a new `output` (except `fdm_thumbnail`, which edits the G-code it is given).
 
+Other printers: `printers_list` shows what the project knows. A printer is added under `printers:` in `slicecraft.yaml` in `cwd`, often as `base: saturn4-ultra-16k` or `base: centauri-carbon-2` with the fields that differ, and chosen with `resin.printer` / `fdm.printer` there or the `printer` argument (docs/user-guide/configuration.md).
+
 ## Resin (Saturn 4 Ultra 16K)
 
-1. `mesh_info` — check the model is closed and fits 211.68 x 118.37 x 220 mm. Fix scale with `mesh_transform` (`step: ["scale=..."]`).
+1. `mesh_size` — its size, whether it fits 211.68 x 118.37 x 220 mm, and the largest scale that does. Change the size with `mesh_scale` (`height: 120`, `longest: 80`, `scale: "150%"`, or `fit: "bed"`; proportions are kept). `mesh_info` checks the model is closed.
 2. `mesh_render` with `output: "inline"` — look at it. Orient with `rotate=X,Y,Z` steps.
-3. `resin_slice` — `.goo` by default; `file_format: "ctb"` writes encrypted CTB. Change exposure with `set: ["exposure=2.5", "bottom_exposure=30"]`; `resin_settings` lists the keys.
-4. Read the report: empty layers mean the model floats or has gaps. slicecraft does not add supports; for parts that need them, slice a model that already has supports.
-5. `resin_layer` with `output: "inline"` and `index` (negative counts from the top) to look at layers.
-6. `resin_edit` to change exposure or waits without slicing again, or to convert `.goo` and `.ctb`.
+3. Supports: `resin_islands` lists what starts in mid-air. `resin_supports` (`preset` light, medium, heavy; `set` for tip_diameter, spacing, lift, ...) writes the model lifted on a tree of supports; check `islands_after` is 0 and look at it with `mesh_render` (front and iso). Add points where something is missed (`points: ["X,Y,Z"]`) or keep tips off a face (`remove: ["X,Y,Z,R"]`). `resin_slice supports: "medium"` does both in one call.
+4. `resin_slice` — `.goo` by default; `file_format: "ctb"` writes encrypted CTB. Change exposure with `set: ["exposure=2.5", "bottom_exposure=30"]`; `resin_settings` lists the keys.
+5. Read the report: empty layers mean the model floats or has gaps.
+6. `resin_layer` with `output: "inline"` and `index` (negative counts from the top) to look at layers.
+7. `resin_edit` to change exposure or waits without slicing again, or to convert `.goo` and `.ctb`.
 
 The 16K has a tilt vat: lift and retract are fixed at 0.05 and the second stage at 0. Use the wait times for timing.
 
@@ -23,11 +26,12 @@ The 16K has a tilt vat: lift and retract are fixed at 0.05 and the second stage 
 1. `fdm_project`. One object per printed piece: `input: ["Lid=lid.stl@1 + inlay_white.stl@2 + inlay_red.stl@4", "Bottom=bottom.stl@1 + blocker.stl:support_blocker"]`. Meshes that share a frame (inlays, modifiers, blockers) must be parts of one object, never separate objects. A slicer-saved 3MF as input keeps its objects, parts, slots, and types.
    - Settings: `template` (a project the user saved from the slicer, with their presets), or stock presets with `nozzle` (0.2/0.4/0.6/0.8) and `process`. With a template, `filament` only changes colours unless a preset is named (`PLA:#FFFFFF:Elegoo PLA Matte @ECC2`).
    - Read the warnings: floating or overlapping objects mean parts were meant.
-2. `fdm_info` to check key settings, parts, and slots; `mesh_render` with `output: "inline"` shows the slot colours.
+2. `fdm_info` to check key settings, parts, and slots; `mesh_render` with `output: "inline"` shows the slot colours. `mesh_size` lists each object's and part's size and the scale the slicer shows; `mesh_scale` with `target: ["Lid"]` (or `"Lid/1"` for a part) resizes one object in place, on the bed, without touching paint.
 3. `fdm_edit add` puts a file's meshes into an object in that object's source frame (inlays exported with the body land in place even after arranging). `fdm_edit` for per-object settings (`set: ["Lid:ironing_type=top"]`), part types, renames, adding or removing parts; `fdm_assign` for slots; `fdm_paint` for colour bands (`z: "10-12", subdivide: 0.5`), tops (`facing: "up"`), or a figure (below).
 4. `fdm_settings` to put other settings on a finished project (another template, another nozzle, `set: ["enable_support=1"]`).
-5. `fdm_slice` slices with the installed ElegooSlicer/OrcaSlicer and reports time, grams per slot, and the slicer's warnings. Fix what it reports before the user prints.
-6. Slot N prints as tool T(N-1); the printer maps tools to CANVAS trays when the print starts.
+5. Supports: `mesh_info` lists overhangs (area, points in mid-air) and `mesh_render show: "overhangs"` (view bottom) shows them. `fdm_settings supports: "tree"` (or normal, off, tree-manual, normal-manual), `support_angle`, `support_on_plate_only`, `support_slot`, `interface_slot`. Fine control: `fdm_paint` ops with `supports: "enforce" | "block" | "none"` and any selection; check with `mesh_render show: "supports"`. `fdm_info` warns about overhangs with supports off.
+6. `fdm_slice` slices with the installed ElegooSlicer/OrcaSlicer and reports time, grams per slot, and the slicer's warnings. Fix what it reports before the user prints.
+7. Slot N prints as tool T(N-1); the printer maps tools to CANVAS trays when the print starts.
 
 ## Painting a figure
 

@@ -4,7 +4,7 @@
 use anyhow::{anyhow, bail, Result};
 use slicecraft_domain::scene::{Part, PartKind, Scene};
 
-use super::find_object;
+use super::{find_object, Names};
 
 /// An object, or one of its parts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,7 +15,7 @@ pub struct Target {
 
 /// `OBJECT` or `OBJECT/PART`, each by index or name. A whole object name
 /// containing `/` is tried first.
-pub fn target(scene: &Scene, text: &str) -> Result<Target> {
+pub fn target(scene: &(impl Names + ?Sized), text: &str) -> Result<Target> {
     let text = text.trim();
     if let Ok(object) = find_object(scene, text) {
         return Ok(Target { object, part: None });
@@ -24,18 +24,18 @@ pub fn target(scene: &Scene, text: &str) -> Result<Target> {
         .rsplit_once('/')
         .ok_or_else(|| find_object(scene, text).unwrap_err())?;
     let object = find_object(scene, o.trim())?;
-    let parts = &scene.objects[object].parts;
+    let parts = scene.part_names(object);
     let p = p.trim();
     let part = match p.parse::<usize>() {
         Ok(k) if k < parts.len() => k,
-        _ => parts.iter().position(|x| x.name == p).ok_or_else(|| {
+        _ => parts.iter().position(|x| *x == p).ok_or_else(|| {
             anyhow!(
                 "{} has no part '{p}'. Parts: {}",
-                scene.objects[object].name,
+                scene.object_names()[object],
                 parts
                     .iter()
                     .enumerate()
-                    .map(|(k, x)| format!("{k} {}", x.name))
+                    .map(|(k, x)| format!("{k} {x}"))
                     .collect::<Vec<_>>()
                     .join(", ")
             )

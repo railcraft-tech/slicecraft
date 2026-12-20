@@ -36,6 +36,20 @@ pub fn parse_pairs(pairs: &[String]) -> anyhow::Result<Vec<(String, serde_json::
         .collect()
 }
 
+/// Text, also when JSON gives a number (`scale: 1.5` and `scale: "150%"`).
+pub fn text_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        Text(String),
+        Number(f64),
+    }
+    Ok(Option::<Either>::deserialize(d)?.map(|v| match v {
+        Either::Text(t) => t,
+        Either::Number(n) => n.to_string(),
+    }))
+}
+
 /// Worker threads: the machine's cores unless the caller says otherwise.
 pub fn threads(requested: Option<usize>) -> usize {
     requested

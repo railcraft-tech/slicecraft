@@ -10,7 +10,7 @@ mod scan;
 mod write;
 mod xml;
 
-pub use read::read;
+pub use read::{read, read_light, Light};
 pub use xml::{attr as xml_attr_cow, number as xml_number};
 
 /// An attribute by local name, owned.
@@ -20,7 +20,9 @@ pub fn xml_attr(
 ) -> anyhow::Result<Option<String>> {
     Ok(xml::attr(e, name)?.map(|v| v.into_owned()))
 }
-pub use write::{assign_ids, object_path, write, write_with, Compression, Layout};
+pub use write::{
+    assign_ids, object_path, write, write_reusing, write_with, Compression, Layout, Reuse,
+};
 
 use slicecraft_domain::scene::Scene;
 

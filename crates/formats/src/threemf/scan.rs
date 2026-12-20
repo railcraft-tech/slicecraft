@@ -25,11 +25,14 @@ pub(super) struct MeshData {
     pub triangles: Vec<[u32; 3]>,
     pub paint: Vec<(u32, Box<str>)>,
     pub other_paint: Vec<(&'static str, Painted)>,
+    /// Triangles counted but not kept ([`parse_chunk`] with `light`).
+    pub counted: usize,
 }
 
 impl MeshData {
     /// Add `more` after this.
     pub fn append(&mut self, more: MeshData) {
+        self.counted += more.counted;
         let offset = self.triangles.len() as u32;
         if self.vertices.is_empty() {
             self.vertices = more.vertices;
@@ -400,9 +403,11 @@ fn number<T>(
 }
 
 /// The vertices and triangles in a chunk of a run. Other elements there
-/// are skipped.
-pub(super) fn parse_chunk(data: &[u8]) -> Result<MeshData> {
+/// are skipped. With `light`, triangles are only counted and their colour
+/// paint codes listed once each (as triangle 0): enough for sizes and slots.
+pub(super) fn parse_chunk(data: &[u8], light: bool) -> Result<MeshData> {
     let mut out = MeshData::default();
+    let mut codes: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
     let mut others: Vec<(&'static str, &[u8])> = Vec::new();
     let mut i = 0;
     while let Some(off) = memchr(b'<', &data[i..]) {
@@ -453,6 +458,24 @@ pub(super) fn parse_chunk(data: &[u8]) -> Result<MeshData> {
                     bail!("a vertex coordinate is not a number");
                 }
                 out.vertices.push([x, y, z]);
+            }
+            b"triangle" if light => {
+                let (mut color, mut mmu) = (None, None);
+                i = attributes(data, from, |name, value| match name {
+                    b"paint_color" => {
+                        color.get_or_insert(value);
+                    }
+                    b"mmu_segmentation" => {
+                        mmu.get_or_insert(value);
+                    }
+                    _ => {}
+                })?;
+                out.counted += 1;
+                if let Some(code) = color.or(mmu).filter(|c| !c.is_empty()) {
+                    if codes.insert(code) {
+                        out.paint.push((0, text(code)?.into()));
+                    }
+                }
             }
             b"triangle" => {
                 let mut v: [Option<&[u8]>; 3] = [None; 3];
@@ -540,7 +563,7 @@ mod tests {
                 "<!-- </triangles> --><triangle v1=\"0\" v2=\"1\" v3=\"0\"/>"
             );
             for (_, c) in &chunks {
-                parse_chunk(c.as_bytes()).unwrap();
+                parse_chunk(c.as_bytes(), false).unwrap();
             }
         }
     }
@@ -551,7 +574,12 @@ mod tests {
             <!-- <vertex x=\"9\"/> --><triangle v3=\"2\" v1=\"0\" v2=' 1 ' paint_color=\"4&amp;\" mmu_segmentation=\"8\" slic3rpe:custom_supports=\"C\" paint_seam=\"\"/>\
             <triangle v1=\"0\" v2=\"1\" v3=\"2\" paint_color=\"\" slic3rpe:mmu_segmentation=\"8\" paint_supports=\"4\"/>\
             <triangle v1=\"0\" v2=\"1\" v3=\"2\" slic3rpe:mmu_segmentation=\"8\"/>";
-        let m = parse_chunk(data.as_bytes()).unwrap();
+        let m = parse_chunk(data.as_bytes(), false).unwrap();
+        let light = parse_chunk(data.as_bytes(), true).unwrap();
+        assert_eq!(light.vertices, m.vertices);
+        assert!(light.triangles.is_empty());
+        assert_eq!(light.counted, 3);
+        assert_eq!(light.paint, vec![(0, "4&".into()), (0, "8".into())]);
         assert_eq!(m.vertices, vec![[1e-3, -2.0, 3.5], [1.0, 0.0, 0.0]]);
         assert_eq!(m.triangles, vec![[0, 1, 2]; 3]);
         assert_eq!(m.paint, vec![(0, "4&".into()), (2, "8".into())]);
@@ -559,7 +587,7 @@ mod tests {
             m.other_paint,
             vec![("paint_supports", vec![(0, "C".into()), (1, "4".into())])]
         );
-        let err = |s: &str| parse_chunk(s.as_bytes()).unwrap_err().to_string();
+        let err = |s: &str| parse_chunk(s.as_bytes(), false).unwrap_err().to_string();
         assert_eq!(err("<vertex y=\"1\" z=\"1\"/>"), "vertex without x");
         assert_eq!(
             err("<vertex x=\"a\" y=\"1\" z=\"1\"/>"),

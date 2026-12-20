@@ -28,6 +28,8 @@ struct ObjectDef {
     paint: Arc<Painted>,
     other_paint: Vec<(String, Painted)>,
     components: Vec<Component>,
+    /// Triangles of the mesh, counted in a light read where none are kept.
+    counted: usize,
 }
 
 #[derive(Debug)]
@@ -59,10 +61,39 @@ pub fn read<R: Read + Seek>(input: R) -> Result<Package> {
 
 /// [`read`], with model text parsed in chunks of `chunk` bytes.
 pub(super) fn read_chunked<R: Read + Seek>(input: R, chunk: usize) -> Result<Package> {
+    Ok(read_inner(input, chunk, None)?.package)
+}
+
+/// What a light read gives besides the package.
+#[derive(Debug, Default)]
+pub struct Light {
+    /// Every part's mesh has its vertices and no triangles; its colour paint
+    /// lists its distinct codes, each as triangle 0.
+    pub package: Package,
+    /// Each part's triangle count, per object.
+    pub counts: Vec<Vec<usize>>,
+    /// The model file each part's mesh is in, per object.
+    pub files: Vec<Vec<String>>,
+    /// The root model file.
+    pub root: String,
+    /// Every entry of the zip, by name.
+    pub entries: Vec<String>,
+}
+
+/// A light read, for sizes and for writing new transforms: no triangles,
+/// and only the attachments named in `keep`.
+pub fn read_light<R: Read + Seek>(input: R, keep: &[&str]) -> Result<Light> {
+    read_inner(input, CHUNK_BYTES, Some(keep))
+}
+
+/// The package, and what [`Light`] says besides. `light` keeps the named
+/// attachments only, and no triangles.
+fn read_inner<R: Read + Seek>(input: R, chunk: usize, light: Option<&[&str]>) -> Result<Light> {
     let mut zip = zip::ZipArchive::new(input).context("not a 3MF: not a zip file")?;
     let root = root_model(&mut zip)?;
     let mut files: HashMap<String, ModelFile> = HashMap::new();
-    let main = parse_model(&mut zip, &root, chunk)?;
+    let is_light = light.is_some();
+    let main = parse_model(&mut zip, &root, chunk, is_light)?;
     let mut scene = Scene {
         metadata: main.metadata.clone(),
         ..Scene::default()
@@ -87,6 +118,7 @@ pub(super) fn read_chunked<R: Read + Seek>(input: R, chunk: usize) -> Result<Pac
         collect(
             &mut zip,
             chunk,
+            is_light,
             &mut files,
             &path,
             item.object,
@@ -125,6 +157,16 @@ pub(super) fn read_chunked<R: Read + Seek>(input: R, chunk: usize) -> Result<Pac
     for (_, _, file, id) in &meshes {
         *uses.entry((file.as_str(), *id)).or_default() += 1;
     }
+    let mut counts: Vec<Vec<usize>> = scene
+        .objects
+        .iter()
+        .map(|o| vec![0; o.parts.len()])
+        .collect();
+    let mut part_files: Vec<Vec<String>> = scene
+        .objects
+        .iter()
+        .map(|o| vec![String::new(); o.parts.len()])
+        .collect();
     for (object, part, file, id) in &meshes {
         let left = uses.get_mut(&(file.as_str(), *id)).expect("counted above");
         *left -= 1;
@@ -132,6 +174,8 @@ pub(super) fn read_chunked<R: Read + Seek>(input: R, chunk: usize) -> Result<Pac
             .get_mut(file)
             .and_then(|f| f.objects.get_mut(id))
             .expect("collected above");
+        counts[*object][*part] = def.counted;
+        part_files[*object][*part].clone_from(file);
         let part = &mut scene.objects[*object].parts[*part];
         if *left == 0 {
             part.mesh = def.mesh.take().unwrap_or_default();
@@ -144,10 +188,14 @@ pub(super) fn read_chunked<R: Read + Seek>(input: R, chunk: usize) -> Result<Pac
         }
     }
     let mut attachments = Vec::new();
+    let entries: Vec<String> = zip.file_names().map(str::to_string).collect();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
         let name = entry.name().to_string();
         if entry.is_dir() || is_structural(&name) || files.contains_key(&name) {
+            continue;
+        }
+        if light.is_some_and(|keep| !keep.contains(&name.as_str())) {
             continue;
         }
         if name.ends_with(".model") && name.starts_with("3D/") {
@@ -158,10 +206,16 @@ pub(super) fn read_chunked<R: Read + Seek>(input: R, chunk: usize) -> Result<Pac
         entry.read_to_end(&mut bytes)?;
         attachments.push((name, bytes));
     }
-    Ok(Package {
-        scene,
-        attachments,
-        ids,
+    Ok(Light {
+        package: Package {
+            scene,
+            attachments,
+            ids,
+        },
+        counts,
+        files: part_files,
+        root,
+        entries,
     })
 }
 
@@ -204,6 +258,7 @@ fn root_model<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<String> {
 fn collect<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     chunk: usize,
+    light: bool,
     files: &mut HashMap<String, ModelFile>,
     path: &str,
     id: u32,
@@ -215,7 +270,7 @@ fn collect<R: Read + Seek>(
         bail!("components nest deeper than 16 levels at object {id} in {path}");
     }
     if !files.contains_key(path) {
-        let model = parse_model(zip, path, chunk)?;
+        let model = parse_model(zip, path, chunk, light)?;
         files.insert(path.to_string(), model);
     }
     let file = files.get_mut(path).expect("just inserted");
@@ -247,6 +302,7 @@ fn collect<R: Read + Seek>(
         collect(
             zip,
             chunk,
+            light,
             files,
             &sub,
             object,
@@ -274,18 +330,24 @@ fn parse_model<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     path: &str,
     chunk: usize,
+    light: bool,
 ) -> Result<ModelFile> {
     let entry = zip
         .by_name(path)
         .with_context(|| format!("the 3MF has no {path}"))?;
     let size = entry.size();
-    parse_model_stream(entry, size, chunk).with_context(|| format!("in {path}"))
+    parse_model_stream(entry, size, chunk, light).with_context(|| format!("in {path}"))
 }
 
 /// Parse a model file: the inflating thread cuts the mesh runs into
 /// chunks of about `chunk` bytes for the workers, and quick-xml reads the
 /// rest once they are done.
-fn parse_model_stream(input: impl Read, size_hint: u64, chunk: usize) -> Result<ModelFile> {
+fn parse_model_stream(
+    input: impl Read,
+    size_hint: u64,
+    chunk: usize,
+    light: bool,
+) -> Result<ModelFile> {
     let threads = if size_hint < 4 * chunk as u64 {
         1
     } else {
@@ -296,7 +358,7 @@ fn parse_model_stream(input: impl Read, size_hint: u64, chunk: usize) -> Result<
     crate::parallel::ordered(
         threads,
         || splitter.next_chunk(),
-        |(run, bytes): (usize, Vec<u8>)| Ok((run, parse_chunk(&bytes)?)),
+        |(run, bytes): (usize, Vec<u8>)| Ok((run, parse_chunk(&bytes, light)?)),
         |(run, data)| {
             if runs.len() <= run {
                 runs.resize_with(run + 1, MeshData::default);
@@ -321,6 +383,7 @@ fn parse_skeleton(skeleton: &[u8], mut runs: IntoIter<MeshData>) -> Result<Model
     let mut triangles: Vec<[u32; 3]> = Vec::new();
     let mut paint: Vec<(u32, Box<str>)> = Vec::new();
     let mut other_paint: Vec<(String, Painted)> = Vec::new();
+    let mut counted = 0usize;
     let mut metadata_key: Option<String> = None;
     let mut in_build = false;
     loop {
@@ -359,6 +422,7 @@ fn parse_skeleton(skeleton: &[u8], mut runs: IntoIter<MeshData>) -> Result<Model
                     let run = runs
                         .next()
                         .context("the mesh runs and the model text disagree")?;
+                    counted += run.counted;
                     add_run(
                         run,
                         scale,
@@ -447,7 +511,8 @@ fn parse_skeleton(skeleton: &[u8], mut runs: IntoIter<MeshData>) -> Result<Model
                 }
                 b"object" => {
                     if let Some((id, mut def)) = current.take() {
-                        if !triangles.is_empty() {
+                        if !triangles.is_empty() || counted > 0 {
+                            def.counted = counted + triangles.len();
                             let count = vertices.len() as u32;
                             if let Some(bad) = triangles.iter().flatten().find(|&&i| i >= count) {
                                 bail!("object {id}: triangle names vertex {bad} of {count}");
@@ -459,6 +524,7 @@ fn parse_skeleton(skeleton: &[u8], mut runs: IntoIter<MeshData>) -> Result<Model
                             def.paint = Arc::new(std::mem::take(&mut paint));
                             def.other_paint = std::mem::take(&mut other_paint);
                         }
+                        counted = 0;
                         vertices.clear();
                         triangles.clear();
                         paint.clear();
@@ -536,7 +602,7 @@ fn transform_attr(e: &quick_xml::events::BytesStart<'_>) -> Result<Transform> {
 #[cfg(test)]
 pub(super) fn parse_for_test(xml: &str) -> Result<usize> {
     Ok(
-        parse_model_stream(xml.as_bytes(), xml.len() as u64, CHUNK_BYTES)?
+        parse_model_stream(xml.as_bytes(), xml.len() as u64, CHUNK_BYTES, false)?
             .objects
             .len(),
     )

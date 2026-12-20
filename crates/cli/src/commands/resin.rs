@@ -65,6 +65,72 @@ pub struct SliceArgs {
     /// Worker threads. Defaults to every core.
     #[arg(long)]
     pub threads: Option<usize>,
+    /// Add supports before slicing: light, medium, or heavy (none: as it is).
+    #[arg(long)]
+    pub supports: Option<String>,
+    /// Support settings as KEY=VALUE, for example tip_diameter=0.35 lift=3.
+    #[arg(long = "support-set", value_name = "KEY=VALUE")]
+    #[serde(default)]
+    pub support_set: Vec<String>,
+    /// human or json.
+    #[arg(long, value_enum, default_value_t)]
+    #[serde(default)]
+    pub format: OutputFormat,
+}
+
+#[derive(Debug, Clone, Args, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IslandsArgs {
+    /// An STL or 3MF file (in scripts, also mem:NAME).
+    pub input: PathBuf,
+    /// Layer height, mm. Defaults to the printer's (slicecraft.yaml included).
+    #[arg(long)]
+    pub layer_height: Option<f64>,
+    /// Pixel size, mm. Defaults to 0.05.
+    #[arg(long)]
+    pub pixel: Option<f64>,
+    /// human or json.
+    #[arg(long, value_enum, default_value_t)]
+    #[serde(default)]
+    pub format: OutputFormat,
+}
+
+#[derive(Debug, Clone, Args, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupportsArgs {
+    /// An STL or 3MF file (in scripts, also mem:NAME).
+    pub input: PathBuf,
+    /// The model with supports: .3mf, .stl, or (in scripts) mem:NAME.
+    #[arg(short, long)]
+    pub output: PathBuf,
+    /// light, medium (default), or heavy.
+    #[arg(long)]
+    pub preset: Option<String>,
+    /// Settings as KEY=VALUE over the preset, for example tip_diameter=0.35.
+    #[arg(long = "set", value_name = "KEY=VALUE")]
+    #[serde(default)]
+    pub set: Vec<String>,
+    /// Extra support points X,Y,Z (plate mm, on or near the surface).
+    #[arg(long = "point", value_name = "X,Y,Z")]
+    #[serde(default)]
+    pub points: Vec<String>,
+    /// No automatic support point within R of X,Y,Z.
+    #[arg(long, value_name = "X,Y,Z,R")]
+    #[serde(default)]
+    pub remove: Vec<String>,
+    /// Keep the model's XY instead of centring it on the plate.
+    #[arg(long)]
+    #[serde(default)]
+    pub keep_position: bool,
+    /// Layer height of the island check, mm. Defaults to the printer's.
+    #[arg(long)]
+    pub layer_height: Option<f64>,
+    /// Pixel size of the island check, mm. Defaults to 0.05.
+    #[arg(long)]
+    pub pixel: Option<f64>,
+    /// Islands with less than this hanging on them, mm³, get no support of their own. Defaults to 0.03.
+    #[arg(long)]
+    pub min_island: Option<f64>,
     /// human or json.
     #[arg(long, value_enum, default_value_t)]
     #[serde(default)]
@@ -168,6 +234,9 @@ pub struct SliceReport {
     pub summary: SliceSummary,
     /// Wall time of the slicing itself, s.
     pub slicing_seconds: f64,
+    /// The supports added before slicing, when asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports: Option<slicecraft_application::resin::supports::SupportReport>,
 }
 
 /// What `resin_info` read from a slice file.
@@ -186,12 +255,12 @@ fn resin_printer(config: &Config, id: Option<&str>) -> Result<(Printer, ResinMac
     let id = id
         .or(config.resin.printer.as_deref())
         .unwrap_or(printer::DEFAULT_RESIN);
-    let p = printer::find(id).map_err(anyhow::Error::msg)?;
+    let p = config.printers.find(id).map_err(anyhow::Error::msg)?;
     let machine = p
         .resin()
         .cloned()
         .with_context(|| format!("{id} is not a resin printer"))?;
-    Ok((p, machine))
+    Ok((p.clone(), machine))
 }
 
 fn parse_format(text: &str) -> Result<ResinFormat> {
@@ -276,12 +345,41 @@ pub fn slice(cwd: &Path, files: &Files, args: &SliceArgs) -> Outcome {
             }
         }
         let settings = settings(&machine, &config, &args.set)?;
-        let scene = files.scene(cwd, &args.input)?;
+        let mut scene = files.scene(cwd, &args.input)?;
+        let preset = args.supports.as_deref().filter(|p| *p != "none");
+        let support_report = match preset {
+            Some(preset) => {
+                let replaced = slicecraft_application::resin::supports::remove_supports(&mut scene);
+                if !args.keep_position {
+                    center_scene(&mut scene);
+                }
+                let request = support_request(
+                    preset,
+                    &args.support_set,
+                    &[],
+                    &[],
+                    settings.layer_height,
+                    None,
+                    None,
+                    threads(args.threads),
+                )?;
+                let mut r =
+                    slicecraft_application::resin::supports::add_supports(&mut scene, &request)?;
+                r.replaced |= replaced;
+                Some(r)
+            }
+            None => {
+                if !args.support_set.is_empty() {
+                    bail!("support_set needs supports (light, medium, or heavy)");
+                }
+                None
+            }
+        };
         let mut mesh = scene.world_mesh();
         if mesh.is_empty() {
             bail!("{} has no triangles", input.display());
         }
-        if !args.keep_position {
+        if !args.keep_position && support_report.is_none() {
             mesh.center_xy(0.0, 0.0);
             mesh.drop_to_bed();
         }
@@ -308,18 +406,291 @@ pub fn slice(cwd: &Path, files: &Files, args: &SliceArgs) -> Outcome {
             format,
             summary: summary.clone(),
             slicing_seconds: (elapsed * 100.0).round() / 100.0,
+            supports: support_report.clone(),
         };
         let outcome = Outcome::report(&report, args.format.is_json(), || {
             format!(
-                "{} for {} {}\n{}sliced in {:.2} s\n",
+                "{} for {} {}\n{}{}sliced in {:.2} s\n",
                 format.extension().to_uppercase(),
                 printer.vendor,
                 printer.model,
+                support_report.as_ref().map_or(String::new(), supports_text),
                 summary_text(&summary),
                 elapsed
             )
         })?;
         Ok(outcome.after(&written(&output, replaced)))
+    })())
+}
+
+/// Centre the scene's XY on the plate and stand it on Z = 0. Returns how
+/// far it moved.
+fn center_scene(scene: &mut slicecraft_domain::scene::Scene) -> [f64; 3] {
+    let b = scene.bounds();
+    if b.is_empty() {
+        return [0.0; 3];
+    }
+    let c = b.center();
+    let d = [-c[0], -c[1], -b.min[2]];
+    let t = slicecraft_domain::geometry::Transform::translation(d);
+    for o in &mut scene.objects {
+        o.transform = o.transform.then(&t);
+    }
+    d
+}
+
+fn numbers(text: &str, n: usize, what: &str) -> Result<Vec<f64>> {
+    let v: Vec<f64> = text
+        .split(',')
+        .map(|p| p.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .with_context(|| format!("{what} '{text}'"))?;
+    if v.len() != n {
+        bail!("{what} '{text}' needs {n} numbers");
+    }
+    Ok(v)
+}
+
+/// A support request from a preset, settings, points, and removals.
+#[allow(clippy::too_many_arguments)]
+fn support_request(
+    preset: &str,
+    set: &[String],
+    points: &[String],
+    remove: &[String],
+    layer_height: f64,
+    pixel: Option<f64>,
+    min_island: Option<f64>,
+    threads: usize,
+) -> Result<slicecraft_application::resin::supports::SupportRequest> {
+    use slicecraft_domain::resin::supports::SupportSettings;
+    let mut settings = SupportSettings::preset(preset)
+        .with_context(|| format!("supports '{preset}': use {}", SupportSettings::PRESETS))?;
+    for (key, value) in parse_pairs(set)? {
+        let text = match &value {
+            serde_json::Value::String(t) => t.clone(),
+            other => other.to_string(),
+        };
+        settings.set(&key, &text).map_err(anyhow::Error::msg)?;
+    }
+    let given = points
+        .iter()
+        .map(|p| numbers(p, 3, "point").map(|v| [v[0], v[1], v[2]]))
+        .collect::<Result<Vec<_>>>()?;
+    let remove = remove
+        .iter()
+        .map(|p| numbers(p, 4, "remove").map(|v| [v[0], v[1], v[2], v[3]]))
+        .collect::<Result<Vec<_>>>()?;
+    let pixel = pixel.unwrap_or(0.05);
+    if pixel.is_nan() || pixel <= 0.0 || layer_height.is_nan() || layer_height <= 0.0 {
+        bail!("pixel and layer_height must be above 0");
+    }
+    if min_island.is_some_and(|m| !m.is_finite() || m < 0.0) {
+        bail!("min_island must be 0 or more mm³");
+    }
+    Ok(slicecraft_application::resin::supports::SupportRequest {
+        settings,
+        given,
+        remove,
+        layer_height,
+        pixel_mm: pixel,
+        min_island: min_island.unwrap_or(0.03),
+        threads,
+    })
+}
+
+fn supports_text(r: &slicecraft_application::resin::supports::SupportReport) -> String {
+    let s = &r.stats;
+    let mut out = format!(
+        "supports: {} points ({} minima, {} islands, {} on overhangs, {} given{}), {} trunks, {} joins, {} detours, {} standing on the model; {:.0} mm³; model lifted {:.2} mm, {:.2} mm tall in all\n",
+        s.points,
+        s.minima,
+        s.islands,
+        s.overhangs,
+        s.given,
+        if s.dropped > 0 {
+            format!(", {} dropped where no head fits", s.dropped)
+        } else {
+            String::new()
+        },
+        s.trunks,
+        s.merges,
+        s.detours,
+        s.on_model,
+        r.support_volume_mm3,
+        r.lifted_mm,
+        r.height_mm,
+    );
+    if r.islands_after == 0 {
+        out.push_str(&format!(
+            "islands: {} on the lifted model with {} mm³ or more hanging on them; none left unsupported{}\n",
+            r.islands_before,
+            r.min_island,
+            if r.tiny_islands_after > 0 {
+                format!(
+                    " ({} smaller ones left: hair tips and edges that join the model within a few layers)",
+                    r.tiny_islands_after
+                )
+            } else {
+                String::new()
+            }
+        ));
+    } else {
+        out.push_str(&format!(
+            "warning: {} island(s) still start in mid-air, at {} (output coordinates; in the input they are {:.2} mm lower); look there with mesh_render and add points (point X,Y,Z) where a head fits\n",
+            r.islands_after,
+            r.unsupported
+                .iter()
+                .take(5)
+                .map(|p| format!("({:.1}, {:.1}, {:.2})", p[0], p[1], p[2]))
+                .collect::<Vec<_>>()
+                .join(", "),
+            r.lifted_mm
+        ));
+    }
+    let at = |list: &[[f64; 3]]| {
+        list.iter()
+            .take(5)
+            .map(|p| format!("({:.1}, {:.1}, {:.1})", p[0], p[1], p[2]))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if s.dropped > 0 {
+        out.push_str(&format!(
+            "no head fits at {} point(s), e.g. {}\n",
+            s.dropped,
+            at(&s.dropped_at)
+        ));
+    }
+    if s.on_model > 0 {
+        out.push_str(&format!(
+            "{} branch(es) stand on the model (marks on its surface there), e.g. {}\n",
+            s.on_model,
+            at(&s.on_model_at)
+        ));
+    }
+    if s.forced > 0 {
+        out.push_str(&format!(
+            "{} branch(es) found no clear way and touch the model on their way down\n",
+            s.forced
+        ));
+    }
+    if s.stranded > 0 {
+        out.push_str(&format!(
+            "{} head(s) left out: their branch found no way down and nothing to stand on, e.g. at {}\n",
+            s.stranded,
+            at(&s.stranded_at)
+        ));
+    }
+    if r.replaced {
+        out.push_str("supports added earlier were replaced\n");
+    }
+    out
+}
+
+/// The layer height slices use: the printer's, with slicecraft.yaml's.
+fn layer_height(cwd: &Path) -> Result<f64> {
+    let config = load_config(cwd)?;
+    let (_, machine) = resin_printer(&config, None)?;
+    Ok(settings(&machine, &config, &[])?.layer_height)
+}
+
+pub fn islands(cwd: &Path, files: &Files, args: &IslandsArgs) -> Outcome {
+    Outcome::from_result((|| {
+        let scene = files.scene(cwd, &args.input)?;
+        let mesh = scene.world_mesh();
+        if mesh.is_empty() {
+            bail!("{} has nothing printed", Files::shown(cwd, &args.input));
+        }
+        let lh = match args.layer_height {
+            Some(h) => h,
+            None => layer_height(cwd)?,
+        };
+        let pixel = args.pixel.unwrap_or(0.05);
+        if lh.is_nan() || lh <= 0.0 || pixel.is_nan() || pixel <= 0.0 {
+            bail!("layer_height and pixel must be above 0");
+        }
+        let mut r =
+            slicecraft_application::resin::islands::islands(&mesh, lh, pixel, threads(None), None);
+        // The biggest hanging parts first, 500 at most.
+        r.islands.sort_by(|a, b| b.volume.total_cmp(&a.volume));
+        r.islands.truncate(500);
+        let big = r.islands.iter().filter(|i| i.volume >= 0.03).count();
+        Outcome::report(&r, args.format.is_json(), || {
+            let mut out = format!(
+                "{} island(s) in {} layers of {} mm at {} mm pixels; {big} with 0.03 mm³ or more hanging on them (listed first)\n",
+                r.count, r.layers, r.layer_height, r.pixel_mm
+            );
+            for i in r.islands.iter().take(40) {
+                out.push_str(&format!(
+                    "  layer {} (Z {:.2}): {:.3} mm² at X {:.2} Y {:.2}, {:.3} mm³ hangs on it\n",
+                    i.layer, i.z, i.area, i.x, i.y, i.volume
+                ));
+            }
+            if r.count > 40 {
+                out.push_str(&format!("  and {} more in format json\n", r.count - 40));
+            }
+            out
+        })
+    })())
+}
+
+pub fn supports(cwd: &Path, files: &Files, args: &SupportsArgs) -> Outcome {
+    Outcome::from_result((|| {
+        files.guard(cwd, &args.output, &[&args.input])?;
+        let mut project = files.project(cwd, &args.input)?;
+        // Supports from an earlier run come off before the model is
+        // centred, so it centres where it did then.
+        let replaced =
+            slicecraft_application::resin::supports::remove_supports(&mut project.package.scene);
+        let moved = if args.keep_position {
+            [0.0; 3]
+        } else {
+            center_scene(&mut project.package.scene)
+        };
+        let lh = match args.layer_height {
+            Some(h) => h,
+            None => layer_height(cwd)?,
+        };
+        let request = support_request(
+            args.preset.as_deref().unwrap_or("medium"),
+            &args.set,
+            &args.points,
+            &args.remove,
+            lh,
+            args.pixel,
+            args.min_island,
+            threads(None),
+        )?;
+        // Points and removals are in the input's coordinates.
+        let mut request = request;
+        for p in &mut request.given {
+            *p = [p[0] + moved[0], p[1] + moved[1], p[2] + moved[2]];
+        }
+        for p in &mut request.remove {
+            *p = [p[0] + moved[0], p[1] + moved[1], p[2] + moved[2], p[3]];
+        }
+        let mut r = slicecraft_application::resin::supports::add_supports(
+            &mut project.package.scene,
+            &request,
+        )?;
+        r.replaced |= replaced;
+        let mut fit = String::new();
+        if let Ok((_, machine)) = resin_printer(&load_config(cwd)?, None) {
+            if let Err(e) = machine.plate.fits(&project.package.scene.bounds()) {
+                fit = format!("warning: with supports, {e}\n");
+            }
+        }
+        let note = files.write(
+            cwd,
+            project,
+            &args.output,
+            super::files::Compression::Normal,
+        )?;
+        Ok(Outcome::report(&r, args.format.is_json(), || {
+            format!("{}{fit}", supports_text(&r))
+        })?
+        .after(&note))
     })())
 }
 
@@ -549,10 +920,15 @@ pub fn edit(cwd: &Path, args: &EditArgs) -> Outcome {
             )?,
         };
         let info = ResinFileStore.open(&input)?.info().clone();
-        let known = printer::catalog()
-            .iter()
-            .filter_map(|p| p.resin().cloned())
-            .find(|m| m.machine_name.eq_ignore_ascii_case(&info.machine_name));
+        let config = load_config(cwd)?;
+        let chosen = config
+            .resin
+            .printer
+            .as_deref()
+            .unwrap_or(printer::DEFAULT_RESIN);
+        let known = config
+            .printers
+            .by_machine_name(&info.machine_name, Some(chosen));
         let tilt_vat = match known {
             Some(m) => m.tilt_vat.then_some(m.tilt_seconds),
             // UVtools' rule: any Saturn 4 Ultra has a tilt vat.

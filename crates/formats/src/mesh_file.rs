@@ -116,6 +116,59 @@ pub fn write_package_with(
     result
 }
 
+/// A project 3MF written with [`threemf::write_reusing`], beside `path` and
+/// renamed into place.
+pub fn write_reusing(
+    package: &Package,
+    path: &Path,
+    compression: Compression,
+    reuse: &threemf::Reuse,
+) -> Result<()> {
+    create_parent(path)?;
+    let temp = temp_beside(path);
+    let result = (|| {
+        let file =
+            File::create(&temp).with_context(|| format!("cannot write {}", path.display()))?;
+        threemf::write_reusing(
+            package,
+            BufWriter::with_capacity(1 << 20, file),
+            compression,
+            reuse,
+        )?;
+        std::fs::rename(&temp, path).with_context(|| format!("cannot write {}", path.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// A binary STL copied from `input` to `output` through `t` without
+/// building its mesh ([`stl::transform_copy`]), beside `output` and renamed
+/// into place. Returns the triangle count.
+pub fn transform_stl(
+    input: &Path,
+    output: &Path,
+    t: &slicecraft_domain::geometry::Transform,
+) -> Result<usize> {
+    let source = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
+    create_parent(output)?;
+    let temp = temp_beside(output);
+    let result = (|| {
+        let file =
+            File::create(&temp).with_context(|| format!("cannot write {}", output.display()))?;
+        let n = stl::transform_copy(source, file, t)
+            .with_context(|| format!("in {}", input.display()))?;
+        std::fs::rename(&temp, output)
+            .with_context(|| format!("cannot write {}", output.display()))?;
+        Ok(n)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 /// Make the folder `path` goes in, when it is missing.
 pub fn create_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {

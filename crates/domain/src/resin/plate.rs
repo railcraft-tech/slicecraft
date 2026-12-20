@@ -10,6 +10,7 @@ use crate::geometry::Bounds;
 /// with X along the long side. Image rows go down, so model +Y is a smaller
 /// row. Pixels need not be square: the Saturn 4 Ultra 16K has 14 x 19 µm.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Plate {
     /// Pixels along X, the long side.
     pub width_px: u32,

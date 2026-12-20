@@ -139,6 +139,9 @@ fn previews_for(job: &SliceJob) -> [Preview; 2] {
 
 impl SliceWriter for GooWriter {
     fn begin(&mut self, job: &SliceJob) -> Result<()> {
+        ResinFormat::Goo
+            .holds(&job.plate, &job.machine_name)
+            .map_err(anyhow::Error::msg)?;
         // The header is written again at the end with the totals.
         self.out.write_all(&header(job, &SliceSummary::default()))?;
         Ok(())

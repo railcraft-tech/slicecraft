@@ -5,12 +5,14 @@
 //! with the non-zero rule, one row at a time, handing each lit run to a
 //! [`RunSink`]. A 16K layer is 94 megapixels; its runs are a few kilobytes.
 
+pub mod islands;
 pub mod job;
 pub mod plan;
 pub mod plate;
 pub mod raster;
 pub mod settings;
 pub mod slice;
+pub mod supports;
 
 pub use job::{Preview, SliceJob, SliceSummary};
 pub use plan::{LayerPlan, PrintPlan};

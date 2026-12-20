@@ -75,8 +75,12 @@ enum PrintersKind {
 enum MeshKind {
     /// Size, volume, and whether the mesh is closed.
     Info(mesh::InfoArgs),
+    /// Width, depth, and height of a model, its objects, and parts, and how far it fits a printer.
+    Size(mesh::SizeArgs),
     /// Scale, rotate, mirror, move, centre, or drop, into a new file.
     Transform(mesh::TransformArgs),
+    /// Scale a model, objects, or parts to a factor, a size in mm, or a box, keeping proportions.
+    Scale(mesh::ScaleArgs),
     /// STL to 3MF and back.
     Convert(mesh::ConvertArgs),
     /// A shaded PNG of the model.
@@ -97,6 +101,10 @@ enum ResinKind {
     Edit(resin::EditArgs),
     /// The settings a slice starts from.
     Settings(resin::SettingsArgs),
+    /// Regions that start in mid-air, layer by layer.
+    Islands(resin::IslandsArgs),
+    /// Lift a model above a pad and hold it on a tree of supports.
+    Supports(resin::SupportsArgs),
 }
 
 #[derive(Subcommand)]
@@ -170,6 +178,8 @@ fn main() {
         },
         Command::Mesh { kind } => match kind {
             MeshKind::Info(a) => mesh::info(&cwd, &Files::DISK, &a),
+            MeshKind::Size(a) => mesh::size(&cwd, &Files::DISK, &a),
+            MeshKind::Scale(a) => mesh::scale(&cwd, &Files::DISK, &a),
             MeshKind::Transform(a) => mesh::transform(&cwd, &Files::DISK, &a),
             MeshKind::Convert(a) => mesh::convert(&cwd, &Files::DISK, &a),
             MeshKind::Render(a) => mesh::render(&cwd, &Files::DISK, &a),
@@ -183,6 +193,8 @@ fn main() {
                 ResinKind::Preview(a) => resin::preview(&cwd, &a),
                 ResinKind::Edit(a) => resin::edit(&cwd, &a),
                 ResinKind::Settings(a) => resin::settings_list(&cwd, &a),
+                ResinKind::Islands(a) => resin::islands(&cwd, &Files::DISK, &a),
+                ResinKind::Supports(a) => resin::supports(&cwd, &Files::DISK, &a),
             }
         }
         Command::Fdm { kind } => match kind {

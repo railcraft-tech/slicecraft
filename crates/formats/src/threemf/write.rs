@@ -88,6 +88,34 @@ pub fn write_with<W: Write + Seek>(
     write_chunked(package, layout, out, compression, CHUNK_ITEMS)
 }
 
+/// Entries of another 3MF to copy as they are stored there, compressed:
+/// object `i`'s meshes (`3D/Objects/object_<i+1>.model`, which must hold
+/// exactly the meshes [`assign_ids`] numbers for it) and other files.
+#[derive(Debug, Clone)]
+pub struct Reuse {
+    pub source: std::path::PathBuf,
+    pub entries: Vec<String>,
+}
+
+/// [`write_with`] in the split layout, copying `reuse`'s entries instead of
+/// writing them: object meshes are not formatted, so their `Mesh`es may be
+/// empty.
+pub fn write_reusing<W: Write + Seek>(
+    package: &Package,
+    out: W,
+    compression: Compression,
+    reuse: &Reuse,
+) -> Result<()> {
+    write_inner(
+        package,
+        Layout::Split,
+        out,
+        compression,
+        CHUNK_ITEMS,
+        Some(reuse),
+    )
+}
+
 pub(super) fn write_chunked<W: Write + Seek>(
     package: &Package,
     layout: Layout,
@@ -95,22 +123,72 @@ pub(super) fn write_chunked<W: Write + Seek>(
     compression: Compression,
     chunk_items: usize,
 ) -> Result<()> {
+    write_inner(package, layout, out, compression, chunk_items, None)
+}
+
+fn write_inner<W: Write + Seek>(
+    package: &Package,
+    layout: Layout,
+    out: W,
+    compression: Compression,
+    chunk_items: usize,
+    reuse: Option<&Reuse>,
+) -> Result<()> {
+    let mut source = match reuse {
+        Some(r) => Some(
+            zip::ZipArchive::new(std::io::BufReader::new(
+                std::fs::File::open(&r.source)
+                    .with_context(|| format!("cannot open {}", r.source.display()))?,
+            ))
+            .with_context(|| format!("{} is not a zip file", r.source.display()))?,
+        ),
+        None => None,
+    };
+    let reused = |name: &str| reuse.is_some_and(|r| r.entries.iter().any(|e| e == name));
+    let mut copy = |zip: &mut ZipOut<W>, name: &str| -> Result<()> {
+        let source = source.as_mut().expect("reuse given");
+        let index = source.index_for_name(name).with_context(|| {
+            format!(
+                "cannot copy {name}: {} has no such entry",
+                reuse.expect("given").source.display()
+            )
+        })?;
+        let mut entry = source
+            .by_index_raw(index)
+            .with_context(|| format!("cannot copy {name}"))?;
+        let method = match entry.compression() {
+            zip::CompressionMethod::Stored => 0,
+            zip::CompressionMethod::Deflated => 8,
+            other => anyhow::bail!("{name} is compressed with {other:?}, which cannot be copied"),
+        };
+        let (crc, size, csize) = (entry.crc32(), entry.size(), entry.compressed_size());
+        zip.add_raw(name, method, crc, size, csize, &mut entry)
+    };
     let mut zip = ZipOut::new(out, crate::bytes::now_utc());
     let method = compression.method();
     let scene = &package.scene;
     let ids = assign_ids(scene);
 
+    let extra: &[String] = reuse.map_or(&[], |r| &r.entries);
     zip.add(
         "[Content_Types].xml",
-        content_types(package).as_bytes(),
+        content_types(package, extra).as_bytes(),
         method,
     )?;
-    zip.add("_rels/.rels", root_rels(package).as_bytes(), method)?;
+    zip.add("_rels/.rels", root_rels(package, extra).as_bytes(), method)?;
 
     if layout == Layout::Split {
         let mut rels = String::from(RELS_HEAD);
         for (i, object) in scene.objects.iter().enumerate() {
             let path = object_path(i);
+            if reused(&path) {
+                copy(&mut zip, &path)?;
+                rels.push_str(&format!(
+                    " <Relationship Target=\"/{path}\" Id=\"rel-{}\" Type=\"{MODEL_REL}\"/>\n",
+                    i + 1
+                ));
+                continue;
+            }
             let mut pieces = vec![Piece::Text(format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"{CORE_NS}\" xmlns:p=\"{PRODUCTION_NS}\" requiredextensions=\"p\">\n <resources>\n"
             ).into_bytes())];
@@ -222,6 +300,14 @@ pub(super) fn write_chunked<W: Write + Seek>(
         };
         zip.add(name, bytes, method)
             .with_context(|| format!("cannot add {name}"))?;
+    }
+    if let Some(r) = reuse {
+        let meshes: Vec<String> = (0..scene.objects.len()).map(object_path).collect();
+        for name in r.entries.iter().filter(|e| !meshes.contains(e)) {
+            if package.attachment(name).is_none() {
+                copy(&mut zip, name)?;
+            }
+        }
     }
     zip.finish()?;
     Ok(())
@@ -370,6 +456,7 @@ fn write_entry<W: Write + Seek>(
             let data = match method {
                 Method::Stored => text,
                 Method::Deflate(level) => deflate(&text, level, index + 1 == count)?,
+                Method::Raw(_) => anyhow::bail!("raw entries are copied, not formatted"),
             };
             Ok((data, crc, len))
         },
@@ -446,13 +533,14 @@ fn format_triangles(out: &mut Vec<u8>, part: &Part, range: Range<usize>) {
 
 const RELS_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n";
 
-fn root_rels(package: &Package) -> String {
+fn root_rels(package: &Package, extra: &[String]) -> String {
     let mut rels = String::from(RELS_HEAD);
     rels.push_str(&format!(
         " <Relationship Target=\"/{MODEL_PATH}\" Id=\"rel-1\" Type=\"{MODEL_REL}\"/>\n"
     ));
+    let has = |name: &str| package.attachment(name).is_some() || extra.iter().any(|e| e == name);
     for name in ["Metadata/plate_1.png", "Metadata/thumbnail.png"] {
-        if package.attachment(name).is_some() {
+        if has(name) {
             rels.push_str(&format!(
                 " <Relationship Target=\"/{name}\" Id=\"rel-2\" Type=\"{THUMBNAIL_REL}\"/>\n"
             ));
@@ -460,7 +548,7 @@ fn root_rels(package: &Package) -> String {
                 rels.push_str(&format!(
                     " <Relationship Target=\"/{name}\" Id=\"rel-4\" Type=\"http://schemas.bambulab.com/package/2021/cover-thumbnail-middle\"/>\n"
                 ));
-                if package.attachment("Metadata/plate_1_small.png").is_some() {
+                if has("Metadata/plate_1_small.png") {
                     rels.push_str(" <Relationship Target=\"/Metadata/plate_1_small.png\" Id=\"rel-5\" Type=\"http://schemas.bambulab.com/package/2021/cover-thumbnail-small\"/>\n");
                 }
             }
@@ -471,11 +559,14 @@ fn root_rels(package: &Package) -> String {
     rels
 }
 
-fn content_types(package: &Package) -> String {
+fn content_types(package: &Package, extra: &[String]) -> String {
     let mut text = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n <Default Extension=\"png\" ContentType=\"image/png\"/>\n",
     );
-    let has = |ext: &str| package.attachments.iter().any(|(n, _)| n.ends_with(ext));
+    let has = |ext: &str| {
+        package.attachments.iter().any(|(n, _)| n.ends_with(ext))
+            || extra.iter().any(|n| n.ends_with(ext))
+    };
     if has(".gcode") {
         text.push_str(" <Default Extension=\"gcode\" ContentType=\"text/x.gcode\"/>\n");
     }

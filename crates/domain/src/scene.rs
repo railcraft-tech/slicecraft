@@ -235,6 +235,48 @@ impl Object {
         b
     }
 
+    /// Slots the printed parts print with, their paint included, in order.
+    pub fn printed_slots(&self) -> Vec<u32> {
+        let mut used: Vec<u32> = (0..self.parts.len())
+            .filter(|&k| self.parts[k].kind.is_solid())
+            .map(|k| self.part_slot(k))
+            .collect();
+        for part in self.parts.iter().filter(|p| p.kind.is_solid()) {
+            used.extend(paint_slots(part.paint.iter().map(|(_, code)| &**code)));
+        }
+        used.sort_unstable();
+        used.dedup();
+        used
+    }
+
+    /// What [`Outline`] keeps of the object.
+    pub fn outline(&self) -> ObjectOutline {
+        ObjectOutline {
+            name: self.name.clone(),
+            transform: self.transform,
+            unprintable: self.unprintable,
+            slots: self.printed_slots(),
+            parts: self
+                .parts
+                .iter()
+                .map(|p| {
+                    let t = p.transform.then(&self.transform);
+                    let mut bounds = Bounds::EMPTY;
+                    for v in &p.mesh.vertices {
+                        bounds.add(t.apply(crate::geometry::widen(*v)));
+                    }
+                    PartOutline {
+                        name: p.name.clone(),
+                        kind: p.kind,
+                        transform: p.transform,
+                        bounds,
+                        triangles: p.mesh.triangles.len(),
+                    }
+                })
+                .collect(),
+        }
+    }
+
     /// Move the object so its lowest point is on the plate.
     pub fn drop_to_bed(&mut self) {
         let b = self.bounds();
@@ -243,6 +285,133 @@ impl Object {
                 .transform
                 .then(&Transform::translation([0.0, 0.0, -b.min[2]]));
         }
+    }
+}
+
+/// The slots painted triangles use, from the slicer's paint codes.
+pub fn paint_slots<'a>(codes: impl IntoIterator<Item = &'a str>) -> Vec<u32> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut states = Vec::new();
+    for code in codes {
+        if !seen.insert(code) {
+            continue;
+        }
+        if let Ok(tree) = crate::fdm::paint::PaintTree::decode(code) {
+            states.clear();
+            tree.states(&mut states);
+            out.extend(states.iter().copied().filter(|s| *s > 0));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// What sizes, scaling, and plate checks need of a scene: names, types,
+/// transforms, plate bounds, and slots, without meshes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Outline {
+    pub objects: Vec<ObjectOutline>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ObjectOutline {
+    pub name: String,
+    /// Object to plate.
+    pub transform: Transform,
+    pub parts: Vec<PartOutline>,
+    /// The slicer leaves the object out of the print.
+    pub unprintable: bool,
+    /// Slots the printed parts print with, paint included.
+    pub slots: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PartOutline {
+    pub name: String,
+    pub kind: PartKind,
+    /// Part to object.
+    pub transform: Transform,
+    /// Plate coordinates of the part's vertices.
+    pub bounds: Bounds,
+    pub triangles: usize,
+}
+
+impl ObjectOutline {
+    /// Plate bounds of the printed parts, as [`Object::bounds`].
+    pub fn bounds(&self) -> Bounds {
+        self.parts
+            .iter()
+            .filter(|p| p.kind.is_solid())
+            .fold(Bounds::EMPTY, |b, p| b.union(&p.bounds))
+    }
+
+    /// The printed parts' bounds, or every part's when none is printed.
+    pub fn measured(&self) -> Bounds {
+        Some(self.bounds())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| {
+                self.parts
+                    .iter()
+                    .fold(Bounds::EMPTY, |b, p| b.union(&p.bounds))
+            })
+    }
+}
+
+impl Outline {
+    /// Plate bounds of every printed part.
+    pub fn bounds(&self) -> Bounds {
+        self.objects
+            .iter()
+            .fold(Bounds::EMPTY, |b, o| b.union(&o.bounds()))
+    }
+
+    /// Apply `change`. Bounds follow exactly when its transform is
+    /// axis-aligned, as scales and moves are.
+    pub fn apply(&mut self, change: &Change) -> Result<(), String> {
+        let o = self
+            .objects
+            .get_mut(change.object)
+            .ok_or_else(|| format!("no object {}", change.object))?;
+        match change.part {
+            None => {
+                o.transform = o.transform.then(&change.plate);
+                for p in &mut o.parts {
+                    p.bounds = p.bounds.transformed(&change.plate);
+                }
+            }
+            Some(k) => {
+                let into = change.part_transform(&o.transform)?;
+                let p = o
+                    .parts
+                    .get_mut(k)
+                    .ok_or_else(|| format!("{} has no part {k}", o.name))?;
+                p.transform = p.transform.then(&into);
+                p.bounds = p.bounds.transformed(&change.plate);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A plate-space transform for one object, or one part of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Change {
+    pub object: usize,
+    pub part: Option<usize>,
+    /// Applied in plate coordinates, after everything else.
+    pub plate: Transform,
+}
+
+impl Change {
+    /// What a part's own transform takes on so that its plate coordinates
+    /// change by `plate`: object, plate change, back into the object.
+    fn part_transform(&self, object: &Transform) -> Result<Transform, String> {
+        let back = object
+            .inverse()
+            .ok_or("the object's transform is flat and cannot be undone")?;
+        Ok(object.then(&self.plate).then(&back))
     }
 }
 
@@ -260,6 +429,33 @@ impl Scene {
             out.append(&o.world_mesh());
         }
         out
+    }
+
+    /// The scene without its meshes.
+    pub fn outline(&self) -> Outline {
+        Outline {
+            objects: self.objects.iter().map(Object::outline).collect(),
+        }
+    }
+
+    /// Apply `change` to the transforms; meshes and paint stay as they are.
+    pub fn apply(&mut self, change: &Change) -> Result<(), String> {
+        let o = self
+            .objects
+            .get_mut(change.object)
+            .ok_or_else(|| format!("no object {}", change.object))?;
+        match change.part {
+            None => o.transform = o.transform.then(&change.plate),
+            Some(k) => {
+                let into = change.part_transform(&o.transform)?;
+                let p = o
+                    .parts
+                    .get_mut(k)
+                    .ok_or_else(|| format!("{} has no part {k}", o.name))?;
+                p.transform = p.transform.then(&into);
+            }
+        }
+        Ok(())
     }
 
     pub fn triangles(&self) -> usize {
@@ -299,5 +495,59 @@ mod tests {
         assert_eq!(b.min, [10.0, 0.0, 0.0]);
         assert_eq!(b.max, [12.0, 2.0, 2.0]);
         assert_eq!(o.bounds(), b);
+    }
+
+    #[test]
+    fn a_part_scaled_on_a_turned_object_follows_the_plate_box() {
+        use crate::resize::Pivot;
+        let mut o = Object::from_mesh("base", Mesh::cuboid([0.0; 3], [10.0; 3]));
+        o.parts.push(Part {
+            name: "logo".into(),
+            mesh: Mesh::cuboid([2.0, 2.0, 10.0], [4.0, 6.0, 11.0]).into(),
+            ..Part::default()
+        });
+        o.transform = Transform::rotation_deg([0.0, 0.0, 30.0])
+            .then(&Transform::translation([100.0, 50.0, 0.0]));
+        let mut scene = Scene {
+            objects: vec![o],
+            ..Scene::default()
+        };
+        let mut outline = scene.outline();
+        let before = outline.objects[0].parts[1].bounds;
+        let change = Change {
+            object: 0,
+            part: Some(1),
+            plate: Pivot::Center.scale(&before, [2.0; 3]),
+        };
+        scene.apply(&change).unwrap();
+        outline.apply(&change).unwrap();
+        let measured = scene.outline();
+        let close = |a: Bounds, b: Bounds| {
+            (0..3).all(|i| (a.min[i] - b.min[i]).abs() < 1e-4 && (a.max[i] - b.max[i]).abs() < 1e-4)
+        };
+        assert!(close(
+            measured.objects[0].parts[1].bounds,
+            outline.objects[0].parts[1].bounds
+        ));
+        let c = measured.objects[0].parts[1].bounds.center();
+        assert!((0..3).all(|i| (c[i] - before.center()[i]).abs() < 1e-4));
+        // The base did not move.
+        assert!(close(
+            measured.objects[0].parts[0].bounds,
+            outline.objects[0].parts[0].bounds
+        ));
+        // A whole object: the transform takes it.
+        let whole = Change {
+            object: 0,
+            part: None,
+            plate: Transform::scale([0.5; 3]),
+        };
+        scene.apply(&whole).unwrap();
+        outline.apply(&whole).unwrap();
+        assert!(close(
+            scene.outline().objects[0].bounds(),
+            outline.objects[0].bounds()
+        ));
+        assert!((scene.objects[0].transform.axis_scales()[0] - 0.5).abs() < 1e-12);
     }
 }

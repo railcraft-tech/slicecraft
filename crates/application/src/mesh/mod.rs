@@ -1,9 +1,15 @@
-//! Mesh use cases: inspect, transform, and place models.
+//! Mesh use cases: inspect, transform, size, scale, and place models.
+
+pub mod scale;
+
+pub use scale::{
+    plan_scale, scale_text, size, size_text, ScalePlan, ScaleReport, ScaleRequest, SizeReport,
+};
 
 use serde::{Deserialize, Serialize};
-use slicecraft_domain::geometry::Bounds;
 use slicecraft_domain::geometry::Transform;
-use slicecraft_domain::mesh::MeshStats;
+use slicecraft_domain::geometry::{Bounds, Vec3};
+use slicecraft_domain::mesh::{Mesh, MeshStats};
 use slicecraft_domain::scene::{ObjectInfo, Scene};
 
 /// One step of a transform, applied in the order given.
@@ -70,6 +76,93 @@ pub struct SceneReport {
     /// Separate pieces of each object's printed parts, numbered as
     /// `fdm_paint` `shell` takes them: at most the 100 largest per object.
     pub shells: Vec<ShellInfo>,
+    /// What needs supports, per object.
+    pub overhangs: Vec<Overhangs>,
+}
+
+/// What of an object needs supports.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct Overhangs {
+    /// The object, as fdm_info numbers it.
+    pub object: usize,
+    /// The threshold: downward faces flatter than this many degrees from horizontal count (OrcaSlicer's support_threshold_angle).
+    pub angle: f64,
+    /// Area of those faces, mm², without faces on the object's bottom.
+    pub area: f64,
+    /// How many triangles that is.
+    pub triangles: usize,
+    /// Points lower than everything around them, above the object's bottom: each starts in mid-air and needs a support.
+    pub points: usize,
+    /// The lowest of those points, plate mm, at most 20.
+    pub lowest: Vec<Vec3>,
+}
+
+/// Overhangs of every object at `angle` degrees.
+pub fn overhangs(scene: &Scene, angle: f64) -> Vec<Overhangs> {
+    use slicecraft_domain::geometry::{cross, length, sub, widen};
+    let min_cos = angle.clamp(0.0, 90.0).to_radians().cos();
+    scene
+        .objects
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let bottom = o.bounds().min[2];
+            let mut out = Overhangs {
+                object: i,
+                angle,
+                area: 0.0,
+                triangles: 0,
+                points: 0,
+                lowest: Vec::new(),
+            };
+            let mut points = Vec::new();
+            for part in o.parts.iter().filter(|p| p.kind.is_solid()) {
+                let t = part.transform.then(&o.transform);
+                let world: Vec<Vec3> = part
+                    .mesh
+                    .vertices
+                    .iter()
+                    .map(|v| t.apply(widen(*v)))
+                    .collect();
+                for tri in &part.mesh.triangles {
+                    let p = tri.map(|v| world[v as usize]);
+                    let nrm = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+                    let l = length(nrm);
+                    let on_bottom = p.iter().all(|q| q[2] - bottom < 0.05);
+                    if l > 0.0 && nrm[2] / l < -min_cos && !on_bottom {
+                        out.area += l / 2.0;
+                        out.triangles += 1;
+                    }
+                }
+                let narrow = Mesh {
+                    vertices: world.iter().map(|p| p.map(|c| c as f32)).collect(),
+                    triangles: part.mesh.triangles.clone(),
+                };
+                // A low point over solid (a dimple in a top face, a shell
+                // inside another) does not start in mid-air.
+                let index = slicecraft_domain::resin::supports::ModelIndex::new(&narrow);
+                points.extend(
+                    slicecraft_domain::fdm::surface::minima(
+                        &narrow.vertices,
+                        &narrow.triangles,
+                        bottom,
+                        0.05,
+                    )
+                    .into_iter()
+                    .filter(|p| !index.inside([p[0], p[1], p[2] - 0.05])),
+                );
+            }
+            out.points = points.len();
+            points.sort_by(|a, b| a[2].total_cmp(&b[2]));
+            points.truncate(20);
+            out.lowest = points
+                .into_iter()
+                .map(|p| p.map(|c| (c * 100.0).round() / 100.0))
+                .collect();
+            out.area = (out.area * 100.0).round() / 100.0;
+            out
+        })
+        .collect()
 }
 
 /// One shell: a piece of a part joined through shared vertices.
@@ -149,8 +242,15 @@ pub fn shells(scene: &Scene) -> (Vec<ShellInfo>, Vec<usize>) {
     (out, counts)
 }
 
+/// The report, with overhangs at OrcaSlicer's default 30 degrees.
 pub fn report(scene: &Scene) -> SceneReport {
+    report_at(scene, 30.0)
+}
+
+/// The report with overhangs at `angle` degrees.
+pub fn report_at(scene: &Scene, angle: f64) -> SceneReport {
     SceneReport {
+        overhangs: overhangs(scene, angle),
         shells: shells(scene).0,
         objects: scene
             .objects
@@ -206,6 +306,21 @@ pub fn report_text(r: &SceneReport) -> String {
             out.push_str(&format!(", filament {f}"));
         }
         out.push('\n');
+        if let Some(h) = r.overhangs.iter().find(|h| h.object == o.index) {
+            if h.triangles + h.points > 0 {
+                out.push_str(&format!(
+                    "      overhangs flatter than {}°: {:.1} mm² ({} triangles); {} point(s) start in mid-air{}\n",
+                    h.angle,
+                    h.area,
+                    h.triangles,
+                    h.points,
+                    h.lowest.first().map_or(String::new(), |p| format!(
+                        ", the lowest at X {:.1} Y {:.1} Z {:.1}",
+                        p[0], p[1], p[2]
+                    ))
+                ));
+            }
+        }
         let shells: Vec<&ShellInfo> = r.shells.iter().filter(|s| s.object == o.index).collect();
         if shells.len() > 1 {
             for s in shells.iter().take(30) {
@@ -256,5 +371,21 @@ mod tests {
             serde_json::from_str(r#"[{"scale":[2,2,2]},"drop",{"mirror":[true,false,false]}]"#)
                 .unwrap();
         assert_eq!(steps.len(), 3);
+    }
+
+    #[test]
+    fn a_table_top_overhangs_and_its_corners_start_in_mid_air() {
+        // A plate held up by nothing: its underside overhangs; a cube on
+        // the bed does not.
+        let mut m = Mesh::cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        m.append(&Mesh::cuboid([20.0, 0.0, 5.0], [40.0, 20.0, 7.0]));
+        let scene = Scene {
+            objects: vec![Object::from_mesh("t", m)],
+            ..Scene::default()
+        };
+        let h = &overhangs(&scene, 30.0)[0];
+        assert!((h.area - 400.0).abs() < 1e-6, "{h:?}");
+        assert_eq!(h.triangles, 2);
+        assert_eq!(h.lowest[0][2], 5.0);
     }
 }

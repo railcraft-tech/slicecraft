@@ -16,10 +16,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use slicecraft_application::fdm::paint::PaintCache;
-use slicecraft_domain::scene::Scene;
+use slicecraft_domain::scene::{Change, Outline, Scene};
 use slicecraft_formats::mesh_file::{self, MeshFormat};
 use slicecraft_formats::orca::{self, Project};
+use slicecraft_formats::outline::OutlineFile;
 use slicecraft_formats::threemf::Layout;
+use slicecraft_formats::threemf::Reuse;
 
 use super::output::{place, refuse_overwrite, written};
 
@@ -173,6 +175,60 @@ impl Memory {
     }
 }
 
+/// A model read for a command that changes transforms only, to be written
+/// with [`Files::write_transformed`]. Large files are read without their
+/// triangles when the output lets them be copied as they are.
+pub struct Transforming {
+    outline: Outline,
+    how: How,
+}
+
+enum How {
+    /// A project as commands hold it, or read without triangles with the
+    /// entries to copy (`reuse`); the latter is only ever written that way.
+    Project {
+        project: Box<Project>,
+        reuse: Option<Reuse>,
+    },
+    /// A binary STL, copied through the object's transform record by record.
+    Stl { source: PathBuf },
+}
+
+impl Transforming {
+    /// The model's outline, as changed so far.
+    pub fn outline(&self) -> &Outline {
+        &self.outline
+    }
+
+    /// The project, unless the model is an STL copied record by record.
+    pub fn project(&self) -> Option<&Project> {
+        match &self.how {
+            How::Project { project, .. } => Some(project),
+            How::Stl { .. } => None,
+        }
+    }
+
+    pub fn project_mut(&mut self) -> Option<&mut Project> {
+        match &mut self.how {
+            How::Project { project, .. } => Some(project),
+            How::Stl { .. } => None,
+        }
+    }
+
+    /// Change transforms.
+    pub fn apply(&mut self, change: &Change) -> Result<()> {
+        self.outline.apply(change).map_err(anyhow::Error::msg)?;
+        if let How::Project { project, .. } = &mut self.how {
+            project
+                .package
+                .scene
+                .apply(change)
+                .map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    }
+}
+
 /// The memory name in `path`, without `mem:`.
 pub fn memory_name(path: &Path) -> Option<&str> {
     path.to_str()?.strip_prefix(MEM)
@@ -284,6 +340,113 @@ impl<'a> Files<'a> {
             m.remember(&file, &project);
         }
         Ok(project)
+    }
+
+    /// The outline of a project or mesh: from memory, or the run's copy of
+    /// the file, when there is one; otherwise read without meshes.
+    pub fn outline(&self, cwd: &Path, path: &Path) -> Result<OutlineFile> {
+        let held = |p: Project| OutlineFile {
+            outline: p.package.scene.outline(),
+            project: p.package.attachment(orca::PROJECT_SETTINGS).is_some(),
+            printer_model: p.printer_model,
+            printer_preset: p.printer_preset,
+        };
+        if self.name(path)?.is_some() {
+            return Ok(held(self.project(cwd, path)?));
+        }
+        let file = place(cwd, path);
+        if let Some(project) = self.memory.and_then(|m| m.cached(&file)) {
+            return Ok(held(project));
+        }
+        slicecraft_formats::outline::read(&file)
+    }
+
+    /// Read `input` for a command that changes only transforms and writes
+    /// `output`. Disk to disk, a binary STL to an STL is copied record by
+    /// record, and a project 3MF whose meshes are where the writer puts
+    /// them is read without triangles, its meshes copied compressed.
+    pub fn for_transforms(&self, cwd: &Path, input: &Path, output: &Path) -> Result<Transforming> {
+        let disk = self.name(input)?.is_none() && self.name(output)?.is_none();
+        let file = place(cwd, input);
+        let held = self.memory.and_then(|m| m.cached(&file)).is_some();
+        if disk && !held {
+            let to = MeshFormat::of_path(&place(cwd, output))?;
+            match (MeshFormat::of_path(&file)?, to) {
+                (MeshFormat::Stl, MeshFormat::Stl) => {
+                    let mut f = std::fs::File::open(&file)
+                        .with_context(|| format!("cannot open {}", file.display()))?;
+                    if slicecraft_formats::stl::binary_count(&mut f)?.is_some() {
+                        return Ok(Transforming {
+                            outline: slicecraft_formats::outline::read(&file)?.outline,
+                            how: How::Stl { source: file },
+                        });
+                    }
+                }
+                (MeshFormat::ThreeMf, MeshFormat::ThreeMf) if orca::may_reuse(&file)? => {
+                    let shallow = orca::read_shallow(&file)?;
+                    if let Some(reuse) = shallow.reuse.clone() {
+                        return Ok(Transforming {
+                            outline: slicecraft_formats::outline::of_shallow(&shallow),
+                            how: How::Project {
+                                project: Box::new(shallow.project),
+                                reuse: Some(reuse),
+                            },
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let project = self.project(cwd, input)?;
+        Ok(Transforming {
+            outline: project.package.scene.outline(),
+            how: How::Project {
+                project: Box::new(project),
+                reuse: None,
+            },
+        })
+    }
+
+    /// Write what [`Self::for_transforms`] read, changed, to `output`.
+    /// Returns the note for the report.
+    pub fn write_transformed(
+        &self,
+        cwd: &Path,
+        model: Transforming,
+        output: &Path,
+        compression: Compression,
+    ) -> Result<String> {
+        let file = place(cwd, output);
+        match model.how {
+            How::Stl { source } => {
+                let o = &model.outline.objects[0];
+                let t = o.parts[0].transform.then(&o.transform);
+                let replaced = file.exists();
+                mesh_file::transform_stl(&source, &file, &t)?;
+                Ok(written(&file, replaced))
+            }
+            How::Project {
+                project,
+                reuse: Some(reuse),
+            } => {
+                let replaced = file.exists();
+                orca::write_reusing(
+                    &project,
+                    &file,
+                    &super::fdm::application()?,
+                    compression,
+                    &reuse,
+                )?;
+                Ok(format!(
+                    "{}plate pictures are left out; the slicer draws them when it saves\n",
+                    written(&file, replaced)
+                ))
+            }
+            How::Project {
+                project,
+                reuse: None,
+            } => self.write(cwd, *project, output, compression),
+        }
     }
 
     /// The scene of a project or mesh file.

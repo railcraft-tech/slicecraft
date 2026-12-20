@@ -166,11 +166,73 @@ pub enum OpKind {
     },
 }
 
+/// Which of the slicer's per-triangle paintings an op changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Layer {
+    /// Filament colours (`paint_color`): states are slots.
+    #[default]
+    Color,
+    /// Support painting (`paint_supports`): 1 enforces, 2 blocks.
+    Supports,
+    /// Seam painting (`paint_seam`): 1 enforces, 2 blocks.
+    Seam,
+}
+
+/// The state that asks for supports or a seam.
+pub const ENFORCE: u32 = 1;
+/// The state that forbids them.
+pub const BLOCK: u32 = 2;
+
+impl Layer {
+    /// The part's `other_paint` name, for the layers kept there.
+    pub fn attribute(self) -> Option<&'static str> {
+        match self {
+            Self::Color => None,
+            Self::Supports => Some("paint_supports"),
+            Self::Seam => Some("paint_seam"),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Color => "color",
+            Self::Supports => "supports",
+            Self::Seam => "seam",
+        }
+    }
+
+    /// An op's state as reports say it.
+    fn state_name(self, state: u32) -> String {
+        match (self, state) {
+            (Self::Color, s) => format!("slot {s}"),
+            (_, ENFORCE) => format!("{} enforce", self.name()),
+            (_, BLOCK) => format!("{} block", self.name()),
+            (_, _) => format!("{} none", self.name()),
+        }
+    }
+}
+
+/// The painting `layer` of a part.
+pub fn layer_paint(part: &slicecraft_domain::scene::Part, layer: Layer) -> Arc<Painted> {
+    match layer.attribute() {
+        None => part.paint.clone(),
+        Some(name) => Arc::new(
+            part.other_paint
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, p)| p.clone())
+                .unwrap_or_default(),
+        ),
+    }
+}
+
 /// One op.
 #[derive(Debug, Clone)]
 pub struct OpSpec {
     /// Objects to paint; `None` is every object.
     pub objects: Option<Vec<usize>>,
+    /// The painting it changes; despeckle, grow, and shrink work on colours.
+    pub layer: Layer,
     pub kind: OpKind,
     /// Split triangles crossing the region's edge down to this many mm;
     /// defaults to a quarter of the region (0.2 to 2 mm).
@@ -182,8 +244,10 @@ pub struct OpSpec {
 pub struct OpReport {
     /// The op's place in the list, from 0.
     pub op: usize,
-    /// The slot it painted, when it paints one.
+    /// The slot it painted, when it paints colours.
     pub slot: Option<u32>,
+    /// What it painted: color, supports, or seam, and for supports and seam the state (enforce, block, none).
+    pub painted: String,
     /// Triangles painted whole.
     pub whole: usize,
     /// Triangles split at the region's edge.
@@ -498,7 +562,7 @@ struct Work {
 }
 
 impl Work {
-    fn new(scene: &Scene, threads: usize, cache: &PaintCache) -> Self {
+    fn new(scene: &Scene, threads: usize, cache: &PaintCache, layer: Layer) -> Self {
         let mut parts = Vec::new();
         for (i, o) in scene.objects.iter().enumerate() {
             for (k, part) in o.parts.iter().enumerate() {
@@ -506,8 +570,9 @@ impl Work {
                     continue;
                 }
                 let t = part.transform.then(&o.transform);
+                let original = layer_paint(part, layer);
                 let mut cells = vec![LEAF; part.mesh.triangles.len()];
-                for (j, (tri, _)) in part.paint.iter().enumerate() {
+                for (j, (tri, _)) in original.iter().enumerate() {
                     if let Some(c) = cells.get_mut(*tri as usize) {
                         *c = ORIG | j as u32;
                     }
@@ -515,10 +580,14 @@ impl Work {
                 parts.push(PartWork {
                     object: i,
                     part: k,
-                    base: o.part_slot(k),
+                    base: if layer == Layer::Color {
+                        o.part_slot(k)
+                    } else {
+                        0
+                    },
                     derived: derived(cache, &part.mesh, t),
                     triangles: part.mesh.clone(),
-                    original: part.paint.clone(),
+                    original,
                     cells,
                     trees: Vec::new(),
                     touched: false,
@@ -576,7 +645,7 @@ impl Work {
         for &w in targets {
             let p = &self.parts[w];
             for t in 0..p.triangles.triangles.len() {
-                let d = point_triangle_distance(point, &p.corners(t));
+                let d = slicecraft_domain::geometry::point_triangle_distance(point, &p.corners(t));
                 if best.is_none_or(|(b, _, _)| d < b) {
                     best = Some((d, w, t));
                 }
@@ -584,54 +653,6 @@ impl Work {
         }
         best.map(|(_, w, t)| (w, t))
     }
-}
-
-/// Distance from `p` to the triangle `t`.
-fn point_triangle_distance(p: Vec3, t: &[Vec3; 3]) -> f64 {
-    // Ericson, Real-Time Collision Detection, 5.1.5.
-    let (a, b, c) = (t[0], t[1], t[2]);
-    let ab = sub(b, a);
-    let ac = sub(c, a);
-    let ap = sub(p, a);
-    let d1 = dot(ab, ap);
-    let d2 = dot(ac, ap);
-    let at = |q: Vec3| length(sub(p, q));
-    let lerp = |o: Vec3, d: Vec3, s: f64| [o[0] + d[0] * s, o[1] + d[1] * s, o[2] + d[2] * s];
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return at(a);
-    }
-    let bp = sub(p, b);
-    let d3 = dot(ab, bp);
-    let d4 = dot(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return at(b);
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        return at(lerp(a, ab, d1 / (d1 - d3)));
-    }
-    let cp = sub(p, c);
-    let d5 = dot(ab, cp);
-    let d6 = dot(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return at(c);
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        return at(lerp(a, ac, d2 / (d2 - d6)));
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        return at(lerp(b, sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6))));
-    }
-    let denom = 1.0 / (va + vb + vc);
-    let v = vb * denom;
-    let w = vc * denom;
-    at([
-        a[0] + ab[0] * v + ac[0] * w,
-        a[1] + ab[1] * v + ac[1] * w,
-        a[2] + ab[2] * v + ac[2] * w,
-    ])
 }
 
 /// A selection's regions as one (none: everything), the box they stay
@@ -814,15 +835,29 @@ pub fn paint(
             }
         }
     }
-    let mut work = Work::new(scene, threads, cache);
+    // One work per painting the ops change, made when first needed.
+    let mut works: Vec<(Layer, Work)> = Vec::new();
     let mut report = PaintReport::default();
     for (i, op) in ops.iter().enumerate() {
-        let r = run_op(&mut work, op, i)?;
+        if op.layer != Layer::Color && !matches!(op.kind, OpKind::Paint { .. }) {
+            bail!("op {i}: despeckle, grow, and shrink work on colours only");
+        }
+        let at = match works.iter().position(|(l, _)| *l == op.layer) {
+            Some(at) => at,
+            None => {
+                works.push((op.layer, Work::new(scene, threads, cache, op.layer)));
+                works.len() - 1
+            }
+        };
+        let mut r = run_op(&mut works[at].1, op, i)?;
+        if op.layer != Layer::Color {
+            r.slot = None;
+        }
         report.whole += r.whole;
         report.split += r.split;
         report.kept += r.kept;
         let label = match op.kind {
-            OpKind::Paint { slot, .. } => format!("op {i} (slot {slot})"),
+            OpKind::Paint { slot, .. } => format!("op {i} ({})", op.layer.state_name(slot)),
             OpKind::Despeckle { .. } => format!("op {i} (despeckle)"),
             OpKind::Grow { slot, .. } => format!("op {i} (grow slot {slot})"),
             OpKind::Shrink { slot, .. } => format!("op {i} (shrink slot {slot})"),
@@ -841,13 +876,24 @@ pub fn paint(
         report.ops.push(r);
     }
     // New codes for the parts that changed.
-    for w in &work.parts {
-        if w.touched {
+    for (layer, work) in &works {
+        for w in work.parts.iter().filter(|w| w.touched) {
             let painted = w.finish();
-            scene.objects[w.object].parts[w.part].paint = Arc::new(painted);
+            let part = &mut scene.objects[w.object].parts[w.part];
+            match layer.attribute() {
+                None => part.paint = Arc::new(painted),
+                Some(name) => {
+                    part.other_paint.retain(|(n, _)| n != name);
+                    if !painted.is_empty() {
+                        part.other_paint.push((name.to_string(), painted));
+                    }
+                }
+            }
         }
     }
-    report.slots = slot_areas(&work);
+    if let Some((_, work)) = works.iter().find(|(l, _)| *l == Layer::Color) {
+        report.slots = slot_areas(work);
+    }
     Ok(report)
 }
 
@@ -862,6 +908,12 @@ fn run_op(work: &mut Work, op: &OpSpec, index: usize) -> Result<OpReport> {
     let targets = work.targets(&op.objects);
     let mut report = OpReport {
         op: index,
+        painted: match &op.kind {
+            OpKind::Paint { slot, .. } => op.layer.state_name(*slot),
+            OpKind::Despeckle { .. } => "despeckle".into(),
+            OpKind::Grow { slot, .. } => format!("grow slot {slot}"),
+            OpKind::Shrink { slot, .. } => format!("shrink slot {slot}"),
+        },
         ..OpReport::default()
     };
     match &op.kind {
@@ -1223,7 +1275,7 @@ fn slot_areas(work: &Work) -> Vec<SlotArea> {
 /// Surface per slot and islands smaller than 1 mm² per slot, for every
 /// solid part of `scene`: what `fdm_info` reports about paint.
 pub fn paint_summary(scene: &Scene) -> Vec<SlotSummary> {
-    let work = Work::new(scene, 1, &PaintCache::default());
+    let work = Work::new(scene, 1, &PaintCache::default(), Layer::Color);
     let mut out: Vec<SlotSummary> = slot_areas(&work)
         .into_iter()
         .map(|a| SlotSummary {
@@ -1285,6 +1337,7 @@ mod tests {
     fn op(slot: u32, select: Select) -> OpSpec {
         OpSpec {
             objects: None,
+            layer: Layer::Color,
             kind: OpKind::Paint { slot, select },
             subdivide: None,
         }
@@ -1475,12 +1528,14 @@ mod tests {
         // Despeckle: the 100 mm² top is not a speck at 50 mm², is at 150.
         let small = OpSpec {
             objects: None,
+            layer: Layer::Color,
             kind: OpKind::Despeckle { area: 50.0 },
             subdivide: None,
         };
         assert_eq!(paint_(&mut s, &[small], 1).unwrap().ops[0].whole, 0);
         let big = OpSpec {
             objects: None,
+            layer: Layer::Color,
             kind: OpKind::Despeckle { area: 150.0 },
             subdivide: None,
         };
@@ -1493,6 +1548,66 @@ mod tests {
         };
         paint_(&mut s, &[op(0, all)], 1).unwrap();
         assert!(s.objects[0].parts[0].paint.is_empty());
+    }
+
+    #[test]
+    fn support_paint_goes_to_its_own_layer() {
+        let mut s = cube();
+        let mut enforce = op(
+            ENFORCE,
+            Select {
+                facing: Facing::Down,
+                ..Select::default()
+            },
+        );
+        enforce.layer = Layer::Supports;
+        let mut block = op(
+            BLOCK,
+            Select {
+                facing: Facing::Up,
+                ..Select::default()
+            },
+        );
+        block.layer = Layer::Supports;
+        let r = paint_(
+            &mut s,
+            &[
+                enforce,
+                block,
+                op(
+                    3,
+                    Select {
+                        facing: Facing::Up,
+                        ..Select::default()
+                    },
+                ),
+            ],
+            1,
+        )
+        .unwrap();
+        assert_eq!(r.ops[0].painted, "supports enforce");
+        assert_eq!(r.ops[0].slot, None);
+        let part = &s.objects[0].parts[0];
+        let supports = &part
+            .other_paint
+            .iter()
+            .find(|(n, _)| n == "paint_supports")
+            .unwrap()
+            .1;
+        assert_eq!(supports.len(), 4, "{supports:?}");
+        assert_eq!(part.paint.len(), 2, "colours apart");
+        // Clearing every support state removes the attribute.
+        let mut none = op(
+            0,
+            Select {
+                facing: Facing::Any,
+                only: vec![1, 2],
+                ..Select::default()
+            },
+        );
+        none.layer = Layer::Supports;
+        paint_(&mut s, &[none], 1).unwrap();
+        assert!(s.objects[0].parts[0].other_paint.is_empty());
     }
 
     #[test]
@@ -1539,6 +1654,7 @@ mod tests {
         paint_(&mut s, &[op(2, half)], 1).unwrap();
         let grow = OpSpec {
             objects: None,
+            layer: Layer::Color,
             kind: OpKind::Grow {
                 slot: 2,
                 distance: 2.0,
@@ -1551,6 +1667,7 @@ mod tests {
         assert!(s2 > 10.5 && s2 < 13.5, "{r:?}");
         let shrink = OpSpec {
             objects: None,
+            layer: Layer::Color,
             kind: OpKind::Shrink {
                 slot: 2,
                 distance: 4.0,

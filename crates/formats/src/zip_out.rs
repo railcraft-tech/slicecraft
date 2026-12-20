@@ -17,6 +17,8 @@ pub(crate) enum Method {
     Stored,
     /// Deflate at this zlib level, 1 to 9.
     Deflate(u32),
+    /// Copied as it is from another zip, with that zip's method code.
+    Raw(u16),
 }
 
 impl Method {
@@ -24,6 +26,7 @@ impl Method {
         match self {
             Method::Stored => 0,
             Method::Deflate(_) => 8,
+            Method::Raw(code) => code,
         }
     }
 }
@@ -145,6 +148,7 @@ impl<W: Write + Seek> ZipOut<W> {
         let compressed = match method {
             Method::Stored => None,
             Method::Deflate(level) => Some(deflate(data, level, true)?),
+            Method::Raw(_) => bail!("zip: {name} is raw data; add it with add_raw"),
         };
         let stored = compressed.as_deref().unwrap_or(data);
         let crc = crc32fast::hash(data);
@@ -152,6 +156,27 @@ impl<W: Write + Seek> ZipOut<W> {
         let zip64 = size >= self.limit || csize >= self.limit;
         self.begin_inner(name, method, zip64, crc, csize, size)?;
         self.put(stored)?;
+        self.end(crc, size)
+    }
+
+    /// An entry copied from another zip as it is stored there: `data` gives
+    /// its `csize` stored bytes; `crc` and `size` are of its contents.
+    pub(crate) fn add_raw(
+        &mut self,
+        name: &str,
+        method: u16,
+        crc: u32,
+        size: u64,
+        csize: u64,
+        data: impl std::io::Read,
+    ) -> Result<()> {
+        let zip64 = size >= self.limit || csize >= self.limit;
+        self.begin_inner(name, Method::Raw(method), zip64, crc, csize, size)?;
+        let copied = std::io::copy(&mut data.take(csize), &mut self.out)?;
+        self.offset += copied;
+        if copied != csize {
+            bail!("zip: {name} ended after {copied} of {csize} bytes");
+        }
         self.end(crc, size)
     }
 

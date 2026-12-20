@@ -30,14 +30,33 @@ pub fn arrange(
     spacing: f64,
     keepouts: &[Keepout],
 ) -> Vec<String> {
+    let boxes: Vec<Bounds> = scene.objects.iter().map(Object::bounds).collect();
+    let (moves, missing) = placements(&boxes, bed, spacing, keepouts);
+    for (o, d) in scene.objects.iter_mut().zip(moves) {
+        o.transform = o.transform.then(&Transform::translation(d));
+    }
+    missing
+        .into_iter()
+        .map(|i| scene.objects[i].name.clone())
+        .collect()
+}
+
+/// Where [`arrange`] moves objects whose printed parts have these plate
+/// bounds: a move per object, and the objects that did not fit.
+pub fn placements(
+    boxes: &[Bounds],
+    bed: [f64; 2],
+    spacing: f64,
+    keepouts: &[Keepout],
+) -> (Vec<[f64; 3]>, Vec<usize>) {
     let margin = 5.0;
-    let mut order: Vec<usize> = (0..scene.objects.len()).collect();
-    let sizes: Vec<Bounds> = scene.objects.iter().map(Object::bounds).collect();
-    order.sort_by(|a, b| sizes[*b].size()[1].total_cmp(&sizes[*a].size()[1]));
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|a, b| boxes[*b].size()[1].total_cmp(&boxes[*a].size()[1]));
     let mut placed: Vec<Keepout> = keepouts.to_vec();
+    let mut moves = vec![[0.0; 3]; boxes.len()];
     let mut missing = Vec::new();
     for i in order {
-        let b = sizes[i];
+        let b = boxes[i];
         if b.is_empty() {
             continue;
         }
@@ -67,25 +86,24 @@ pub fn arrange(
         match spot {
             Some(r) => {
                 placed.push(r);
-                let o = &mut scene.objects[i];
-                o.transform = o.transform.then(&Transform::translation([
-                    r[0] - b.min[0],
-                    r[1] - b.min[1],
-                    -b.min[2],
-                ]));
+                moves[i] = [r[0] - b.min[0], r[1] - b.min[1], -b.min[2]];
             }
-            None => missing.push(scene.objects[i].name.clone()),
+            None => missing.push(i),
         }
     }
-    center_group(scene, bed, keepouts, &placed[keepouts.len()..]);
-    missing
+    let [dx, dy] = center_group(bed, keepouts, &placed[keepouts.len()..]);
+    for m in &mut moves {
+        m[0] += dx;
+        m[1] += dy;
+    }
+    (moves, missing)
 }
 
-/// Move the placed group to the middle of the bed when it stays clear of
-/// the keep-outs there.
-fn center_group(scene: &mut Scene, bed: [f64; 2], keepouts: &[Keepout], placed: &[Keepout]) {
+/// How far to move the placed group to the middle of the bed, when it stays
+/// clear of the keep-outs there.
+fn center_group(bed: [f64; 2], keepouts: &[Keepout], placed: &[Keepout]) -> [f64; 2] {
     if placed.is_empty() {
-        return;
+        return [0.0; 2];
     }
     let group = placed
         .iter()
@@ -104,9 +122,9 @@ fn center_group(scene: &mut Scene, bed: [f64; 2], keepouts: &[Keepout], placed: 
         .map(|r| [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy])
         .all(|r| !keepouts.iter().any(|k| overlaps(k, &r)));
     if clear {
-        for o in &mut scene.objects {
-            o.transform = o.transform.then(&Transform::translation([dx, dy, 0.0]));
-        }
+        [dx, dy]
+    } else {
+        [0.0; 2]
     }
 }
 
@@ -143,28 +161,60 @@ pub fn closest(name: &str, candidates: &[String], n: usize) -> Vec<String> {
 }
 
 /// Find an object by index or name.
-pub fn find_object(scene: &Scene, key: &str) -> Result<usize> {
+pub fn find_object(scene: &(impl Names + ?Sized), key: &str) -> Result<usize> {
+    let names = scene.object_names();
     if let Ok(i) = key.parse::<usize>() {
-        if i < scene.objects.len() {
+        if i < names.len() {
             return Ok(i);
         }
     }
-    let hits: Vec<usize> = (0..scene.objects.len())
-        .filter(|&i| scene.objects[i].name == key)
-        .collect();
+    let hits: Vec<usize> = (0..names.len()).filter(|&i| names[i] == key).collect();
     match hits.as_slice() {
         [one] => Ok(*one),
         [] => bail!(
             "no object '{key}'. Objects: {}",
-            scene
-                .objects
+            names
                 .iter()
                 .enumerate()
-                .map(|(i, o)| format!("{i} {}", o.name))
+                .map(|(i, n)| format!("{i} {n}"))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
         _ => bail!("{} objects are named '{key}'; use the index", hits.len()),
+    }
+}
+
+/// Object and part names, of a scene or of its outline, for finding targets.
+pub trait Names {
+    fn object_names(&self) -> Vec<&str>;
+    fn part_names(&self, object: usize) -> Vec<&str>;
+}
+
+impl Names for Scene {
+    fn object_names(&self) -> Vec<&str> {
+        self.objects.iter().map(|o| o.name.as_str()).collect()
+    }
+
+    fn part_names(&self, object: usize) -> Vec<&str> {
+        self.objects[object]
+            .parts
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect()
+    }
+}
+
+impl Names for slicecraft_domain::scene::Outline {
+    fn object_names(&self) -> Vec<&str> {
+        self.objects.iter().map(|o| o.name.as_str()).collect()
+    }
+
+    fn part_names(&self, object: usize) -> Vec<&str> {
+        self.objects[object]
+            .parts
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect()
     }
 }
 
@@ -244,9 +294,34 @@ pub struct PartPicture {
     pub overlay_colors: Vec<[u8; 3]>,
 }
 
+/// What a picture of a project shows.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Show {
+    /// Slot colours and colour paint.
+    #[default]
+    Colors,
+    /// Support paint: enforced green, blocked red, the rest grey.
+    Supports,
+    /// Seam paint, in the same colours.
+    Seam,
+    /// Downward faces flatter than this many degrees from horizontal in
+    /// orange, above the object's bottom.
+    Overhangs(f64),
+}
+
+const GREY: [u8; 3] = [200, 200, 200];
+const ENFORCED: [u8; 3] = [40, 170, 70];
+const BLOCKED: [u8; 3] = [220, 40, 40];
+const OVERHANG: [u8; 3] = [240, 130, 30];
+
 /// Every solid part in slot colours: the part's slot, paint over it, and
 /// the pieces of split paint as their own triangles.
 pub fn part_pictures(scene: &Scene, filaments: &[Filament]) -> Vec<PartPicture> {
+    part_pictures_as(scene, filaments, Show::Colors)
+}
+
+/// Every solid part as `show` says.
+pub fn part_pictures_as(scene: &Scene, filaments: &[Filament], show: Show) -> Vec<PartPicture> {
     use slicecraft_domain::fdm::paint::split4;
     fn leaves(
         tree: &PaintTree,
@@ -273,16 +348,54 @@ pub fn part_pictures(scene: &Scene, filaments: &[Filament]) -> Vec<PartPicture> 
             }
             let base = o.part_slot(k);
             let color = |s: u32| slot_color(filaments, if s == 0 { base } else { s });
+            let state_color = |s: u32| match s {
+                paint::ENFORCE => ENFORCED,
+                paint::BLOCK => BLOCKED,
+                _ => GREY,
+            };
+            let (painting, fill) = match show {
+                Show::Colors => (part.paint.clone(), slot_color(filaments, base)),
+                Show::Supports => (paint::layer_paint(part, paint::Layer::Supports), GREY),
+                Show::Seam => (paint::layer_paint(part, paint::Layer::Seam), GREY),
+                Show::Overhangs(_) => (Default::default(), GREY),
+            };
             let mut picture = PartPicture {
                 object: i,
                 part: k,
-                colors: vec![slot_color(filaments, base); part.mesh.triangles.len()],
+                colors: vec![fill; part.mesh.triangles.len()],
                 hidden: Vec::new(),
                 overlay: Mesh::default(),
                 overlay_colors: Vec::new(),
             };
+            if let Show::Overhangs(angle) = show {
+                use slicecraft_domain::geometry::{cross, length, sub, widen};
+                let min_cos = angle.clamp(0.0, 90.0).to_radians().cos();
+                let bottom = o.bounds().min[2];
+                let t = part.transform.then(&o.transform);
+                let world: Vec<_> = part
+                    .mesh
+                    .vertices
+                    .iter()
+                    .map(|v| t.apply(widen(*v)))
+                    .collect();
+                for (c, tri) in picture.colors.iter_mut().zip(&part.mesh.triangles) {
+                    let p = tri.map(|v| world[v as usize]);
+                    let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+                    let l = length(n);
+                    if l > 0.0 && n[2] / l < -min_cos && p.iter().any(|q| q[2] - bottom >= 0.05) {
+                        *c = OVERHANG;
+                    }
+                }
+            }
+            let color = |s: u32| {
+                if show == Show::Colors {
+                    color(s)
+                } else {
+                    state_color(s)
+                }
+            };
             let mut pieces = Vec::new();
-            for (t, code) in part.paint.iter() {
+            for (t, code) in painting.iter() {
                 let t = *t as usize;
                 let Ok(tree) = PaintTree::decode(code) else {
                     continue;
