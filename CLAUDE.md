@@ -8,7 +8,7 @@ Dependencies point inward: `cli` → adapters → `application` → `domain`. Pu
 
 - `crates/domain` is the pure model and the algorithms: geometry, meshes, scenes, the printer catalog, resin settings and the slicer (cutter, rasteriser), paint codes. No I/O: no filesystem, process, network, or clock.
 - `crates/application` holds the use cases and the ports (traits in `ports/`) they call. It depends only on `domain` and takes adapters as `&dyn Trait`. `slicecraft.yaml` parsing is `application/src/config.rs`.
-- `crates/formats` and `crates/render` are adapters: file formats (STL, 3MF, Orca projects, GOO, CTB) and pictures (software renderer, PNG).
+- `crates/formats`, `crates/render`, `crates/orca`, and `crates/library` are adapters: file formats (STL, 3MF, Orca projects, GOO, CHITUBOX projects), pictures (software renderer, PNG), the installed slicer, and online model libraries (HTTP).
 - `crates/cli` is the composition root. It parses flags and MCP arguments, wires adapters into use cases, and delivers the result. One function per command serves the CLI, MCP, and scripts.
 
 ## Memory and speed

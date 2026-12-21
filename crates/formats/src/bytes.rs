@@ -209,13 +209,6 @@ pub fn now_utc() -> [u32; 6] {
     ]
 }
 
-/// Minutes since 1970, as CTB stores modification times.
-pub fn minutes_now() -> u32 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| (d.as_secs() / 60) as u32)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

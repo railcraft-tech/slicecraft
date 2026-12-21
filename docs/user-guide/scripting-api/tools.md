@@ -20,13 +20,17 @@ The tools:
 |---|---|
 | `printers_list` | The printers slicecraft knows |
 | `printers_show` | One printer's LCD, formats, volume, slots |
+| `library_providers` | Online model libraries and which credentials are set |
+| `library_search` | Models matching words across online libraries |
+| `library_files` | A model in an online library: attributes, print details, files |
+| `library_fetch` | Download a model's files from an online library |
 | `mesh_info` | Size, volume, and whether an STL or 3MF is closed |
 | `mesh_size` | Width, depth, height of the model, its objects, and parts; how far it fits a printer |
 | `mesh_transform` | Scale, rotate, mirror, move, centre, drop into a new file |
 | `mesh_scale` | Scale a model, objects, or parts to a factor, a size in mm, or a box, keeping proportions |
 | `mesh_convert` | STL to 3MF and back |
 | `mesh_render` | A shaded PNG of a model in its slot colours, with a fixed frame, a mm grid, and paint ops previewed |
-| `resin_slice` | Slice to `.goo` or `.ctb`, with supports when asked |
+| `resin_slice` | Slice to `.goo`, with supports when asked |
 | `resin_info` | What a slice file holds |
 | `resin_layer` | One layer as a PNG |
 | `resin_preview` | The stored preview picture |
@@ -34,6 +38,7 @@ The tools:
 | `resin_settings` | The settings a slice starts from |
 | `resin_islands` | Regions that start in mid-air, layer by layer |
 | `resin_supports` | Lift a model above a pad and hold it on a tree of supports |
+| `resin_project` | A CHITUBOX project with the models placed and supports as CHITUBOX supports, and a CHITUBOX profile with the print settings |
 | `fdm_project` | A multi-filament OrcaSlicer/ElegooSlicer project 3MF from files and part groups |
 | `fdm_settings` | Other slicer settings on an existing project: template, stock nozzle and process, filaments |
 | `fdm_info` | Printer, filaments, objects, and paint of a project |

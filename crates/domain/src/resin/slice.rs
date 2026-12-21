@@ -131,7 +131,18 @@ fn cut_triangle(p: [Vec3; 3], z: f64) -> Option<(Vec3, Vec3)> {
     let a = p[lone];
     let b = p[(lone + 1) % 3];
     let c = p[(lone + 2) % 3];
+    // Always from the lower end of the edge (then by X, Y): the two
+    // triangles that share an edge get bit-identical points, so the
+    // rasteriser's half-open rows count a row through their joint exactly
+    // once. Interpolated from opposite ends, the points can differ in the
+    // last bit, and a row through the joint is missed by both edges or hit
+    // by both, which turns its filling inside out.
     let at = |u: Vec3, v: Vec3| -> Vec3 {
+        let (u, v) = if (u[2], u[0], u[1]) <= (v[2], v[0], v[1]) {
+            (u, v)
+        } else {
+            (v, u)
+        };
         let t = (z - u[2]) / (v[2] - u[2]);
         [u[0] + (v[0] - u[0]) * t, u[1] + (v[1] - u[1]) * t, z]
     };
@@ -150,6 +161,33 @@ fn cut_triangle(p: [Vec3; 3], z: f64) -> Option<(Vec3, Vec3)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triangles_sharing_an_edge_cut_it_at_the_same_point() {
+        // A box's side faces are split along a diagonal; cut where the
+        // diagonal crosses a pixel row's centre, every row must be filled
+        // the same way.
+        let mesh = Mesh::cuboid([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let index = SliceIndex::new(&mesh);
+        let mut cutter = index.cutter();
+        let z = 5.95;
+        let active = cutter.advance(z).to_vec();
+        let mut edges = Vec::new();
+        for t in &active {
+            let tri = mesh.triangles[*t as usize];
+            let p = tri.map(|i| widen(mesh.vertices[i as usize]));
+            if let Some(e) = cut_triangle(p, z) {
+                edges.push(e);
+            }
+        }
+        // Every cut end meets another exactly: a closed loop.
+        for (k, e) in edges.iter().enumerate() {
+            assert!(
+                edges.iter().enumerate().any(|(j, f)| j != k && f.0 == e.1),
+                "{e:?} has no edge starting where it ends: {edges:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_cube_cut_in_the_middle_gives_a_counter_clockwise_square() {

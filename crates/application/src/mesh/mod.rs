@@ -78,6 +78,47 @@ pub struct SceneReport {
     pub shells: Vec<ShellInfo>,
     /// What needs supports, per object.
     pub overhangs: Vec<Overhangs>,
+    /// Empty space each object closes in on every side, where resin is trapped; only when asked for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cavities: Vec<ObjectCavities>,
+}
+
+/// An object's cavities.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct ObjectCavities {
+    /// The object, as fdm_info numbers it.
+    pub object: usize,
+    /// What slicing it found.
+    pub report: crate::resin::cavities::CavityReport,
+}
+
+/// Cavities of every object's printed parts, sliced every `layer_height`
+/// mm at `pixel_mm` pixels; those under `min_volume` mm³ only counted.
+pub fn cavities(
+    scene: &Scene,
+    layer_height: f64,
+    pixel_mm: f64,
+    threads: usize,
+    min_volume: f64,
+) -> Vec<ObjectCavities> {
+    scene
+        .objects
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| {
+            let mesh = o.world_mesh();
+            (!mesh.is_empty()).then(|| ObjectCavities {
+                object: i,
+                report: crate::resin::cavities::cavities(
+                    &mesh,
+                    layer_height,
+                    pixel_mm,
+                    threads,
+                    min_volume,
+                ),
+            })
+        })
+        .collect()
 }
 
 /// What of an object needs supports.
@@ -251,6 +292,7 @@ pub fn report(scene: &Scene) -> SceneReport {
 pub fn report_at(scene: &Scene, angle: f64) -> SceneReport {
     SceneReport {
         overhangs: overhangs(scene, angle),
+        cavities: Vec::new(),
         shells: shells(scene).0,
         objects: scene
             .objects
@@ -320,6 +362,12 @@ pub fn report_text(r: &SceneReport) -> String {
                     ))
                 ));
             }
+        }
+        if let Some(c) = r.cavities.iter().find(|c| c.object == o.index) {
+            out.push_str(&format!(
+                "      {}\n",
+                crate::resin::cavities::summary(&c.report)
+            ));
         }
         let shells: Vec<&ShellInfo> = r.shells.iter().filter(|s| s.object == o.index).collect();
         if shells.len() > 1 {

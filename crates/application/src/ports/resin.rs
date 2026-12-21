@@ -42,9 +42,9 @@ pub struct LayerRecord {
 /// What a slice file says about itself.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct SliceInfo {
-    /// `goo` or `ctb`.
+    /// `goo`.
     pub format: ResinFormat,
-    /// For example `GOO V3.0` or `CTB encrypted v5`.
+    /// For example `GOO V3.0`.
     pub version: String,
     /// The printer the file is for, as the file names it.
     pub machine_name: String,
@@ -75,7 +75,7 @@ pub trait SliceReader: Send {
     fn previews(&mut self) -> Result<Vec<Preview>>;
 }
 
-/// Resin slice files: GOO and CTB.
+/// Resin slice files: GOO.
 pub trait ResinFiles: Sync {
     fn open(&self, path: &Path) -> Result<Box<dyn SliceReader>>;
     fn create(&self, path: &Path, format: ResinFormat) -> Result<Box<dyn SliceWriter>>;

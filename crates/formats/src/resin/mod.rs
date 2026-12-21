@@ -1,10 +1,8 @@
-//! Resin slice files: Elegoo GOO v3 and Chitubox CTB.
+//! Resin slice files: Elegoo GOO v3.
 
-mod ctb;
-mod ctb_rle;
 mod goo;
 mod goo_rle;
-mod preview;
+pub(crate) mod preview;
 
 use std::fs::File;
 use std::io::Read;
@@ -15,9 +13,7 @@ use slicecraft_application::ports::{LayerEncoder, ResinFiles, SliceReader, Slice
 use slicecraft_domain::printer::ResinFormat;
 use slicecraft_domain::resin::{ResinSettings, RunSink};
 
-pub use ctb::LAYER_XOR_KEY;
-
-/// GOO and CTB files on disk.
+/// GOO files on disk.
 pub struct ResinFileStore;
 
 impl ResinFiles for ResinFileStore {
@@ -30,17 +26,21 @@ impl ResinFiles for ResinFileStore {
         if head[4..12] == goo::MAGIC {
             return Ok(Box::new(goo::open(path)?));
         }
-        let magic = u32::from_le_bytes(head[..4].try_into().unwrap());
-        if ctb::is_ctb(magic) {
-            return Ok(Box::new(ctb::open(path)?));
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ctb"))
+        {
+            bail!(
+                "{} is a CHITUBOX .ctb: slicecraft reads and writes .goo only (newer .ctb files are encrypted with CHITUBOX's key). Slice the model to .goo, or open a resin_project .chitubox in CHITUBOX",
+                path.display()
+            );
         }
-        bail!("{} is neither a GOO nor a CTB file", path.display())
+        bail!("{} is not a GOO file", path.display())
     }
 
     fn create(&self, path: &Path, format: ResinFormat) -> Result<Box<dyn SliceWriter>> {
         Ok(match format {
             ResinFormat::Goo => Box::new(goo::GooWriter::create(path)?),
-            ResinFormat::Ctb => Box::new(ctb::CtbWriter::create(path)?),
         })
     }
 
@@ -54,14 +54,12 @@ impl ResinFiles for ResinFileStore {
     ) -> Result<()> {
         match format {
             ResinFormat::Goo => goo_rle::decode(data, width, height, sink),
-            ResinFormat::Ctb => ctb_rle::decode(data, width, height, sink),
         }
     }
 
     fn encoder(&self, format: ResinFormat) -> Box<dyn LayerEncoder> {
         match format {
             ResinFormat::Goo => Box::new(GooLayers),
-            ResinFormat::Ctb => Box::new(CtbLayers),
         }
     }
 }
@@ -79,24 +77,6 @@ impl LayerEncoder for GooLayers {
         let mut enc = goo_rle::GooEncoder::new(width);
         draw(&mut enc);
         enc.finish(u64::from(width) * u64::from(height))
-    }
-}
-
-struct CtbLayers;
-
-impl LayerEncoder for CtbLayers {
-    fn encode(
-        &self,
-        index: u32,
-        width: u32,
-        height: u32,
-        draw: &mut dyn FnMut(&mut dyn RunSink),
-    ) -> Vec<u8> {
-        let mut enc = ctb_rle::CtbEncoder::new(width);
-        draw(&mut enc);
-        let mut data = enc.finish(u64::from(width) * u64::from(height));
-        ctb_rle::xor(&mut data, LAYER_XOR_KEY, index);
-        data
     }
 }
 
@@ -121,10 +101,6 @@ impl Motion {
 
     pub fn bottom(s: &ResinSettings) -> Self {
         motion(s, true)
-    }
-
-    pub fn total_lift(&self) -> f64 {
-        self.lift1 + self.lift2
     }
 }
 

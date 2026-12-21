@@ -527,7 +527,7 @@ pub fn tool_comments(tool: &Tool, generator: &mut SchemaGenerator) -> String {
 }
 
 /// A JSON schema as a short type: `int`, `string[]`, `SliceSummary`,
-/// `"goo" | "ctb"`, `map<string, int>`.
+/// `"goo"`, `map<string, int>`.
 pub fn type_text(schema: &Value) -> String {
     if schema == &Value::Bool(true) {
         return "any".into();

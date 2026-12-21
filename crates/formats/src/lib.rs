@@ -1,5 +1,5 @@
-//! File formats: meshes (STL, 3MF), FDM projects (OrcaSlicer 3MF), and
-//! resin slices (CTB, GOO).
+//! File formats: meshes (STL, 3MF), FDM projects (OrcaSlicer 3MF), resin
+//! slices (GOO), and CHITUBOX projects and profiles.
 //!
 //! Readers and writers stream. A mesh is read straight into its indexed
 //! form, and a slice file is written layer by layer as the slicer makes
@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bytes;
+pub mod chitubox;
 pub mod mesh_file;
 pub mod orca;
 pub mod outline;

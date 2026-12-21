@@ -1,6 +1,6 @@
 ---
 name: slicecraft
-description: Prepare 3D prints with the slicecraft MCP tools. Use when the user wants to slice a model for a resin printer (Elegoo Saturn 4 Ultra 16K, .goo or .ctb), inspect or change a resin slice file, check or transform an STL/3MF, or build a multi-colour project for the Elegoo Centauri Carbon 2 with CANVAS (OrcaSlicer/ElegooSlicer 3MF, filament slots, colour painting).
+description: Prepare 3D prints with the slicecraft MCP tools. Use when the user wants to download a model from Printables, MakerWorld, Thingiverse, Cults3D, Meshy, or PrintStash, slice a model for a resin printer (Elegoo Saturn 4 Ultra 16K, .goo, or a CHITUBOX project), inspect or change a resin slice file, check or transform an STL/3MF, or build a multi-colour project for the Elegoo Centauri Carbon 2 with CANVAS (OrcaSlicer/ElegooSlicer 3MF, filament slots, colour painting).
 ---
 
 # slicecraft
@@ -9,15 +9,25 @@ Every tool takes `cwd`, an absolute directory; other paths are relative to it. T
 
 Other printers: `printers_list` shows what the project knows. A printer is added under `printers:` in `slicecraft.yaml` in `cwd`, often as `base: saturn4-ultra-16k` or `base: centauri-carbon-2` with the fields that differ, and chosen with `resin.printer` / `fdm.printer` there or the `printer` argument (docs/user-guide/configuration.md).
 
+## Models from online libraries
+
+1. `library_search` with `query` finds models on Printables, MakerWorld, Thingiverse, Cults3D, a PrintStash server, and the user's Meshy tasks at once; each hit has `PROVIDER:ID`. Read `skipped` (missing credentials) and `errors`.
+2. `library_files` with a hit's `PROVIDER:ID` or a page URL shows the model: licence, price, description, tags, print details (layer height, nozzle, infill, supports, time, filament, printer; per MakerWorld profile per file), and its files. Mind the licence and the price.
+3. `library_fetch` downloads every model file into `models/<provider>-<id>`; the report lists each `path` and whether slicecraft reads it (`readable`: STL, 3MF). `file: ["*.stl"]` picks some. Then `mesh_size` and `mesh_info` on what came, as usual.
+
+When a download is refused for credentials, `library_providers` shows which are set: tell the user to set `SLICECRAFT_<PROVIDER>_<FIELD>` or add it to `~/.slicecraft/secrets.json` (docs/user-guide/library.md says where each token comes from); never ask them to paste a token into the chat. Without a Printables token only older uploads download (unofficially, from the file's direct address); for others give the user the files page the error names, or ask them to set the token. Cults3D's API gives only the user's own designs' files.
+
 ## Resin (Saturn 4 Ultra 16K)
 
-1. `mesh_size` — its size, whether it fits 211.68 x 118.37 x 220 mm, and the largest scale that does. Change the size with `mesh_scale` (`height: 120`, `longest: 80`, `scale: "150%"`, or `fit: "bed"`; proportions are kept). `mesh_info` checks the model is closed.
+1. `mesh_size` — its size, whether it fits 211.68 x 118.37 x 220 mm, and the largest scale that does. Change the size with `mesh_scale` (`height: 120`, `longest: 80`, `scale: "150%"`, or `fit: "bed"`; proportions are kept). `mesh_info` checks the model is closed; `cavities: true` also finds empty space the model closes in (trapped resin, which CHITUBOX warns about).
 2. `mesh_render` with `output: "inline"` — look at it. Orient with `rotate=X,Y,Z` steps.
 3. Supports: `resin_islands` lists what starts in mid-air. `resin_supports` (`preset` light, medium, heavy; `set` for tip_diameter, spacing, lift, ...) writes the model lifted on a tree of supports; check `islands_after` is 0 and look at it with `mesh_render` (front and iso). Add points where something is missed (`points: ["X,Y,Z"]`) or keep tips off a face (`remove: ["X,Y,Z,R"]`). `resin_slice supports: "medium"` does both in one call.
-4. `resin_slice` — `.goo` by default; `file_format: "ctb"` writes encrypted CTB. Change exposure with `set: ["exposure=2.5", "bottom_exposure=30"]`; `resin_settings` lists the keys.
+4. `resin_slice` — writes `.goo` (`.ctb` is not supported; for CHITUBOX use `resin_project`, step 8). Change exposure with `set: ["exposure=2.5", "bottom_exposure=30"]`; `resin_settings` lists the keys.
 5. Read the report: empty layers mean the model floats or has gaps.
 6. `resin_layer` with `output: "inline"` and `index` (negative counts from the top) to look at layers.
-7. `resin_edit` to change exposure or waits without slicing again, or to convert `.goo` and `.ctb`.
+7. `resin_edit` to change exposure or waits of a `.goo` without slicing again.
+8. To print from CHITUBOX instead (or to edit supports there): `resin_project` on the `resin_supports` output (or with `supports: "medium"`) writes a `.chitubox` project with the models placed and the supports as CHITUBOX supports, and a `.cfgx` profile with the settings (`set` as in `resin_slice`). Tell the user to open the project and import the profile once (Settings > Import Profile, material `slicecraft`): projects hold no settings.
+   `resin_project` checks every model with its supports for cavities. When a model has one, decide for that print: a hollow (a big volume, every side several mm) needs a drain hole or filling, or the user's say; a thin crack (a side of one or two pixels) is the model's own crease and prints solid. Specks under `min_cavity` are only counted.
 
 The 16K has a tilt vat: lift and retract are fixed at 0.05 and the second stage at 0. Use the wait times for timing.
 

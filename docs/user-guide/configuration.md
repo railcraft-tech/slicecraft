@@ -9,7 +9,7 @@ printers:                      # your own printers; see below
     tilt_seconds: 4.2
 resin:
   printer: saturn4-ultra-16k   # resin_slice default
-  format: goo                  # goo or ctb
+  format: goo                  # goo, the only format
   settings:                    # over the printer's defaults; --set wins
     exposure: 2.4
     bottom_layers: 6
@@ -24,6 +24,9 @@ scripts:
   batch:
     file: scripts/batch.rhai
     description: Slice every model in models/
+library:                       # online model libraries; see library.md
+  output: models               # library_fetch puts models under models/<provider>-<id>
+  cache_hours: 24              # how long library_files answers from cached replies
 ```
 
 ## printers
@@ -72,7 +75,7 @@ printers:
 |---|---|
 | `plate` | LCD pixels along X (the long side) and Y (at most 65535 for `.goo`), pixel pitch in mm along X and Y, build height in mm. `mirror_x`/`mirror_y` mirror the image while rasterising; printers that only flag a mirrored LCD in the file leave them out |
 | `machine_name` | Written into the file; some firmware checks it, and `.goo` holds at most 31 bytes. `resin_edit` finds the printer by it: `resin.printer` (else the default) when it matches, else the first project printer listed with that name, else a built-in one |
-| `formats` | `goo`, `ctb`, or both; the first is the default |
+| `formats` | `goo` (CHITUBOX `.ctb` is not supported) |
 | `mirrored` | The LCD shows the image mirrored; the file carries a flag |
 | `tilt_vat` | The vat tilts to peel: every lift and retract is set to 0.05 and second stages to 0, after `settings`. A `base` with a tilt vat and `tilt_vat: false` starts from the standard lifting motion instead |
 | `tilt_seconds` | One tilt peel cycle, for print time estimates |
@@ -109,3 +112,12 @@ printers:
 | `keepouts` | Bed areas `[x0, y0, x1, y1]` in mm nothing may cover; `fdm_project` arranges around them and warns about objects on them. Optional |
 
 The presets must exist in the installed ElegooSlicer or OrcaSlicer (user presets included); they are checked when `fdm_project` uses them, not when the file is read.
+
+## library
+
+Where `library_fetch` puts downloads, and how long provider replies are cached ([library.md](library.md)).
+
+- `output`: the directory downloads go under, inside the project (no absolute path, no `..`); each model gets `<provider>-<id>` in it. Defaults to `models`.
+- `cache_hours`: how long `library_files` answers from a cached reply, 0 to 8760. Defaults to 24; 0 turns the cache off.
+
+Credentials, provider addresses (a PrintStash server's `url`), and the secrets file's path are not set here: a project file from someone else could otherwise send your tokens to its own server. They are in the environment or your secrets file (`SLICECRAFT_SECRETS`, an absolute path, else `~/.slicecraft/secrets.json`).

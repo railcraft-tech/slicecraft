@@ -1,4 +1,5 @@
-//! Preview pictures: GOO's raw big-endian RGB565, CTB's RGB15 runs.
+//! Preview pictures: GOO's raw big-endian RGB565, and the RGB15 runs
+//! CHITUBOX projects keep their thumbnail in.
 
 use anyhow::Result;
 use slicecraft_domain::resin::Preview;
@@ -34,7 +35,7 @@ fn rgb15(px: &[u8]) -> u16 {
     (u16::from(px[2]) >> 3) | ((u16::from(px[1]) >> 2) << 5) | ((u16::from(px[0]) >> 3) << 11)
 }
 
-/// CTB's RGB15 run-length picture, little-endian words.
+/// CHITUBOX's RGB15 run-length picture, little-endian words.
 pub fn rgb15_rle(p: &Preview) -> Vec<u8> {
     let mut out = Vec::new();
     let emit = |color: u16, count: u32, out: &mut Vec<u8>| {

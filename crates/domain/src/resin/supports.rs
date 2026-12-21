@@ -1427,6 +1427,7 @@ fn trunk(b: &mut Builder, a: &Node, foot: f64, pad_top: f64, s: &SupportSettings
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resin::project::PieceKind;
 
     #[test]
     fn pieces_are_closed_and_face_outward() {
@@ -1478,6 +1479,70 @@ mod tests {
             b.min[2] >= -1e-6 && b.max[2] <= 15.0 + s.penetration + 1e-6,
             "{b:?}"
         );
+        // Taken apart again: a tip per point, a base per trunk, one pad,
+        // and every triangle in exactly one piece.
+        let pieces = crate::resin::project::pieces(&mesh);
+        let count = |k: PieceKind| pieces.iter().filter(|p| p.kind == k).count();
+        assert_eq!(count(PieceKind::Tip), stats.points);
+        assert_eq!(count(PieceKind::Base), stats.trunks);
+        assert_eq!(count(PieceKind::Pad), 1);
+        assert_eq!(count(PieceKind::Other), 0);
+        assert_eq!(count(PieceKind::StandTip), 0);
+        assert!(count(PieceKind::Joint) > 0 && count(PieceKind::Pillar) > 0);
+        let triangles: usize = pieces.iter().map(|p| p.mesh.triangles.len()).sum();
+        assert_eq!(triangles, mesh.triangles.len());
+        for p in &pieces {
+            assert!(p.top[2] >= p.bottom[2], "{p:?}");
+            assert!(p.mesh.signed_volume() > 0.0, "{:?}", p.kind);
+        }
+        let tip = pieces.iter().find(|p| p.kind == PieceKind::Tip).unwrap();
+        assert!(
+            (tip.top_radius - s.tip_diameter / 2.0).abs() < 1e-4,
+            "{tip:?}"
+        );
+        assert!(
+            (tip.top[2] - (15.0 + s.penetration)).abs() < 1e-4,
+            "{tip:?}"
+        );
+    }
+
+    #[test]
+    fn every_piece_the_builder_makes_is_known_again() {
+        let mut b = Builder {
+            mesh: Mesh::default(),
+            sides: 8,
+        };
+        b.frustum([0.0, 0.0, 10.0], [0.0, 0.0, 8.0], 0.2, 0.5);
+        b.ball([0.0, 0.0, 8.0], 0.5);
+        b.frustum([0.0, 0.0, 8.0], [1.0, 0.0, 3.0], 0.5, 0.6);
+        b.frustum([1.0, 0.0, 3.0], [1.0, 0.0, 1.0], 0.6, 1.5);
+        b.frustum([3.0, 0.0, 9.0], [3.0, 0.0, 6.8], 0.5, 0.2);
+        b.pad(
+            &hull(vec![[0.0, 0.0], [5.0, 0.0], [2.0, 4.0]]),
+            0.0,
+            1.2,
+            3.2,
+            2.0,
+        );
+        let p = crate::resin::project::pieces(&b.mesh);
+        let kinds: Vec<PieceKind> = p.iter().map(|p| p.kind).collect();
+        use PieceKind::*;
+        assert_eq!(kinds, [Tip, Joint, Pillar, Base, StandTip, Pad]);
+        // A ball's radius is its own (1.25 times the branch's), as CHITUBOX's are.
+        assert!((p[1].top[2] - 8.625).abs() < 1e-5 && (p[1].top_radius - 0.625).abs() < 1e-5);
+        assert!((p[2].bottom[0] - 1.0).abs() < 1e-5 && (p[2].bottom_radius - 0.6).abs() < 1e-5);
+        assert!((p[4].bottom_radius - 0.2).abs() < 1e-5 && (p[4].bottom[2] - 6.8).abs() < 1e-5);
+        assert!((p[5].top[2] - 1.2).abs() < 1e-5 && p[5].bottom[2].abs() < 1e-5);
+        // Through a soup and back (an STL welds), the pieces that touch
+        // merge: none is taken for something it is not.
+        let mut welded = crate::mesh::MeshBuilder::default();
+        for t in &b.mesh.triangles {
+            welded.triangle(t.map(|i| b.mesh.vertices[i as usize]));
+        }
+        let w = crate::resin::project::pieces(&welded.finish());
+        assert!(w.len() < p.len(), "{}", w.len());
+        let triangles: usize = w.iter().map(|p| p.mesh.triangles.len()).sum();
+        assert_eq!(triangles, b.mesh.triangles.len());
     }
 
     #[test]

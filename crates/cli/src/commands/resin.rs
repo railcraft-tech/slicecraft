@@ -13,6 +13,7 @@ use slicecraft_application::config::Config;
 use slicecraft_application::ports::{ResinFiles, SliceInfo};
 use slicecraft_application::resin::{self as usecase, RewriteRequest, SliceRequest};
 use slicecraft_domain::printer::{self, Printer, ResinFormat, ResinMachine};
+use slicecraft_domain::resin::project::PieceKind;
 use slicecraft_domain::resin::{ResinSettings, Runs, SliceSummary};
 use slicecraft_formats::resin::ResinFileStore;
 use slicecraft_render::{preview_png, LayerPng, LayerPngOptions, SoftwareRenderer};
@@ -45,13 +46,13 @@ fn progress(label: &'static str) -> impl Fn(u32, u32) + Sync {
 pub struct SliceArgs {
     /// An STL or 3MF file.
     pub input: PathBuf,
-    /// The slice file. Defaults to <name>.goo or <name>.ctb next to the input.
+    /// The slice file. Defaults to <name>.goo next to the input.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
     /// Printer id. Defaults to resin.printer in slicecraft.yaml, then saturn4-ultra-16k.
     #[arg(long)]
     pub printer: Option<String>,
-    /// goo or ctb. Defaults to the output's extension, then the printer's first format.
+    /// goo (the only format). Defaults to the output's extension, then the printer's first format.
     #[arg(long)]
     pub file_format: Option<String>,
     /// Setting changes, for example exposure=2.5 bottom_layers=6. resin settings lists them.
@@ -139,8 +140,56 @@ pub struct SupportsArgs {
 
 #[derive(Debug, Clone, Args, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ProjectArgs {
+    /// An STL or 3MF file (in scripts, also mem:NAME). Supports slicecraft added (resin supports output) become CHITUBOX supports.
+    pub input: PathBuf,
+    /// The CHITUBOX project, .chitubox. Defaults to <name>.chitubox next to the input.
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    /// Printer id. Defaults to resin.printer in slicecraft.yaml, then saturn4-ultra-16k.
+    #[arg(long)]
+    pub printer: Option<String>,
+    /// Print setting changes for the profile, for example exposure=2.5. resin settings lists them.
+    #[arg(long = "set", value_name = "KEY=VALUE")]
+    #[serde(default)]
+    pub set: Vec<String>,
+    /// Keep the models where they are instead of centring them on the plate.
+    #[arg(long)]
+    #[serde(default)]
+    pub keep_position: bool,
+    /// Add supports first: light, medium, or heavy (none: as it is).
+    #[arg(long)]
+    pub supports: Option<String>,
+    /// Support settings as KEY=VALUE, for example tip_diameter=0.35 lift=3.
+    #[arg(long = "support-set", value_name = "KEY=VALUE")]
+    #[serde(default)]
+    pub support_set: Vec<String>,
+    /// The CHITUBOX profile with the print settings. Defaults to <output name>.cfgx; none: no profile.
+    #[arg(long)]
+    pub profile: Option<PathBuf>,
+    /// The CHITUBOX profile to start from. Defaults to the installed CHITUBOX's profile for the printer.
+    #[arg(long)]
+    pub profile_template: Option<PathBuf>,
+    /// Worker threads for supports and the cavity check. Defaults to every core.
+    #[arg(long)]
+    pub threads: Option<usize>,
+    /// Skip the check for cavities (empty space closed in on every side, which traps resin).
+    #[arg(long)]
+    #[serde(default)]
+    pub no_cavity_check: bool,
+    /// Cavities smaller than this, mm³, are only counted (specks in tight creases print solid). Defaults to 0.01.
+    #[arg(long)]
+    pub min_cavity: Option<f64>,
+    /// human or json.
+    #[arg(long, value_enum, default_value_t)]
+    #[serde(default)]
+    pub format: OutputFormat,
+}
+
+#[derive(Debug, Clone, Args, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InfoArgs {
-    /// A .goo or .ctb file.
+    /// A .goo file.
     pub input: PathBuf,
     /// List every layer's height, exposure, and size too.
     #[arg(long)]
@@ -155,7 +204,7 @@ pub struct InfoArgs {
 #[derive(Debug, Clone, Args, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LayerArgs {
-    /// A .goo or .ctb file.
+    /// A .goo file.
     pub input: PathBuf,
     /// Layer number from 0. Negative counts from the top: -1 is the last.
     #[arg(allow_negative_numbers = true)]
@@ -174,7 +223,7 @@ pub struct LayerArgs {
 #[derive(Debug, Clone, Args, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewArgs {
-    /// A .goo or .ctb file.
+    /// A .goo file.
     pub input: PathBuf,
     /// PNG file. inline returns the picture. Defaults to <name>-preview.png.
     #[arg(short, long)]
@@ -187,12 +236,12 @@ pub struct PreviewArgs {
 #[derive(Debug, Clone, Args, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditArgs {
-    /// A .goo or .ctb file.
+    /// A .goo file.
     pub input: PathBuf,
     /// The new file. Its extension picks the format unless file_format is given.
     #[arg(short, long)]
     pub output: PathBuf,
-    /// goo or ctb.
+    /// goo (the only format).
     #[arg(long)]
     pub file_format: Option<String>,
     /// Setting changes, for example exposure=2.5. layer_height cannot change.
@@ -239,6 +288,27 @@ pub struct SliceReport {
     pub supports: Option<slicecraft_application::resin::supports::SupportReport>,
 }
 
+/// What resin_project wrote.
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct ProjectReport {
+    /// The CHITUBOX project written.
+    pub output: String,
+    /// Its size, bytes.
+    pub bytes: u64,
+    /// The printer id.
+    pub printer: String,
+    /// The models in it, with their supports.
+    pub models: Vec<slicecraft_application::resin::project::ModelSummary>,
+    /// What adding supports did, when supports was given.
+    pub supports: Option<slicecraft_application::resin::supports::SupportReport>,
+    /// The CHITUBOX profile with the print settings, when one was written.
+    pub profile: Option<slicecraft_application::ports::ProfileWritten>,
+    /// The print settings, as slicecraft would slice them.
+    pub settings: ResinSettings,
+    /// What would go wrong printing it, and why no profile was written.
+    pub warnings: Vec<String>,
+}
+
 /// What `resin_info` read from a slice file.
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct InfoReport {
@@ -265,7 +335,13 @@ fn resin_printer(config: &Config, id: Option<&str>) -> Result<(Printer, ResinMac
 
 fn parse_format(text: &str) -> Result<ResinFormat> {
     ResinFormat::of_extension(text.trim_start_matches('.'))
-        .with_context(|| format!("'{text}' is not a resin format: use goo or ctb"))
+        .with_context(|| {
+            if text.trim_start_matches('.').eq_ignore_ascii_case("ctb") {
+                "slicecraft does not write .ctb (newer CTB files are encrypted with CHITUBOX's key): use goo, or resin_project to open the print in CHITUBOX and save CTB there".to_string()
+            } else {
+                format!("'{text}' is not a resin format: use goo")
+            }
+        })
 }
 
 /// The printer's defaults, then slicecraft.yaml, then `set`.
@@ -691,6 +767,307 @@ pub fn supports(cwd: &Path, files: &Files, args: &SupportsArgs) -> Outcome {
             format!("{}{fit}", supports_text(&r))
         })?
         .after(&note))
+    })())
+}
+
+fn piece_name(kind: PieceKind, n: usize) -> String {
+    let (one, many) = match kind {
+        PieceKind::Tip => ("tip", "tips"),
+        PieceKind::StandTip => ("tip on the model", "tips on the model"),
+        PieceKind::Pillar => ("pillar", "pillars"),
+        PieceKind::Base => ("base", "bases"),
+        PieceKind::Joint => ("joint", "joints"),
+        PieceKind::Pad => ("pad", "pads"),
+        PieceKind::Other => ("other piece", "other pieces"),
+    };
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn project_text(r: &ProjectReport, machine: &str) -> String {
+    let mut out = format!(
+        "CHITUBOX project for {machine}: {} model(s)\n",
+        r.models.len()
+    );
+    for m in &r.models {
+        let supports = if m.supports.is_empty() {
+            "no supports".to_string()
+        } else {
+            m.supports
+                .iter()
+                .map(|c| piece_name(c.kind, c.count))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        out.push_str(&format!(
+            "  {} at X {:.2} Y {:.2}, bottom Z {:.2}; {:.1} x {:.1} x {:.1} mm, {} triangles; {supports}\n",
+            m.name,
+            m.position[0],
+            m.position[1],
+            m.position[2],
+            m.size[0],
+            m.size[1],
+            m.size[2],
+            m.triangles
+        ));
+        if let Some(c) = &m.cavities {
+            out.push_str(&format!(
+                "    {}\n",
+                slicecraft_application::resin::cavities::summary(c)
+            ));
+        }
+    }
+    if let Some(s) = &r.supports {
+        out.push_str(&supports_text(s));
+    }
+    if let Some(p) = &r.profile {
+        out.push_str(&format!(
+            "profile: {} with the print settings as material '{}' for {} (made from {}); CHITUBOX projects hold no settings: import it once with Settings > Import Profile, then pick that material\n",
+            p.path, p.material, p.machine, p.template
+        ));
+        for n in &p.notes {
+            out.push_str(&format!("  note: {n}\n"));
+        }
+    }
+    for w in &r.warnings {
+        out.push_str(&format!("warning: {w}\n"));
+    }
+    out
+}
+
+/// Whether `path` is in `dir`, symbolic links and `..` resolved: the
+/// deepest folder of `path` that exists is made canonical.
+fn inside(path: &Path, dir: &Path) -> bool {
+    let Ok(dir) = dir.canonicalize() else {
+        return false;
+    };
+    let mut rest = Vec::new();
+    let mut at = path.to_path_buf();
+    loop {
+        if let Ok(c) = at.canonicalize() {
+            let full = rest.iter().rev().fold(c, |p: PathBuf, part| p.join(part));
+            return full.starts_with(&dir);
+        }
+        match (at.file_name(), at.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name.to_os_string());
+                at = parent.to_path_buf();
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Pixel size of the cavity check, mm: fine enough for creases, coarse
+/// enough to take about a second per figure.
+const CAVITY_PIXEL: f64 = 0.05;
+
+pub fn project(cwd: &Path, files: &Files, args: &ProjectArgs) -> Outcome {
+    use slicecraft_application::ports::ResinProfiles;
+    use slicecraft_application::resin::project as usecase_project;
+    use slicecraft_formats::chitubox::profile::ChituboxProfiles;
+    use slicecraft_formats::chitubox::ChituboxFiles;
+    Outcome::from_result((|| {
+        let config = load_config(cwd)?;
+        let (printer, machine) = resin_printer(&config, args.printer.as_deref())?;
+        let input = place(cwd, &args.input);
+        for (what, path) in [("output", &args.output), ("profile", &args.profile)] {
+            if path.as_deref().is_some_and(Files::is_memory) {
+                bail!("{what} must be a file: CHITUBOX opens files, not memory projects");
+            }
+        }
+        let output = match &args.output {
+            Some(path) => place(cwd, path),
+            None if Files::is_memory(&args.input) => {
+                bail!("give output: {} is a memory project", args.input.display())
+            }
+            None => input.with_extension("chitubox"),
+        };
+        if output.extension().is_none_or(|e| e != "chitubox") {
+            bail!(
+                "the output {} must end in .chitubox, the only name CHITUBOX opens as a project",
+                output.display()
+            );
+        }
+        let profile = match &args.profile {
+            Some(p) if p.as_os_str() == "none" => None,
+            Some(p) => Some(place(cwd, p)),
+            None => Some(output.with_extension("cfgx")),
+        };
+        let given = args.profile_template.as_ref().map(|t| place(cwd, t));
+        if profile.is_none() && given.is_some() {
+            bail!("profile_template needs a profile to write: leave profile out or name a file");
+        }
+        let profiles = ChituboxProfiles;
+        // The template, given or installed, is found before anything is
+        // guarded or written: the profile must never land on it.
+        let template = match &profile {
+            Some(_) => given
+                .clone()
+                .or_else(|| profiles.installed(&machine.machine_name)),
+            None => None,
+        };
+        files.guard(cwd, &output, &[&args.input])?;
+        let chitubox = slicecraft_formats::chitubox::profile::data_folder();
+        for path in std::iter::once(&output).chain(profile.as_ref()) {
+            if let Some(dir) = &chitubox {
+                if inside(path, dir) {
+                    bail!(
+                        "{} is in CHITUBOX's own folder {}: slicecraft never writes there; write elsewhere and import it in CHITUBOX",
+                        path.display(),
+                        dir.display()
+                    );
+                }
+            }
+        }
+        if let Some(p) = &profile {
+            if p.extension().is_none_or(|e| e != "cfgx") {
+                bail!(
+                    "the profile {} must end in .cfgx, as CHITUBOX profiles do",
+                    p.display()
+                );
+            }
+            let mut reads: Vec<&Path> = vec![&output];
+            if !Files::is_memory(&args.input) {
+                reads.push(&input);
+            }
+            if let Some(t) = &template {
+                reads.push(t);
+            }
+            refuse_overwrite(p, &reads)?;
+        }
+        let mut settings = settings(&machine, &config, &args.set)?;
+        if machine.tilt_vat {
+            settings = settings.for_tilt_vat();
+        }
+        settings.check().map_err(anyhow::Error::msg)?;
+        // The profile is made, and its template checked, before anything
+        // is written.
+        let mut warnings = Vec::new();
+        let made = match (&profile, &template) {
+            (Some(_), Some(t)) => {
+                let made = profiles.make(t, &settings, "slicecraft")?;
+                if !made
+                    .report
+                    .machine
+                    .trim()
+                    .eq_ignore_ascii_case(machine.machine_name.trim())
+                {
+                    bail!(
+                        "the CHITUBOX profile {} is for {}, not for {} ({}): give the printer's own profile, or printer for that machine",
+                        t.display(),
+                        made.report.machine,
+                        machine.machine_name,
+                        printer.id
+                    );
+                }
+                Some(made)
+            }
+            (Some(_), None) => {
+                warnings.push(format!(
+                    "no profile written: CHITUBOX has no profile for {} installed here (looked in {}); export one from CHITUBOX (Settings > Export single profile) and give it as profile_template",
+                    machine.machine_name,
+                    chitubox.as_ref().map_or_else(
+                        || "nowhere: HOME is not set".into(),
+                        |d| d.join("Conf/MachineConfig").display().to_string()
+                    )
+                ));
+                None
+            }
+            (None, _) => None,
+        };
+        let mut scene = files.scene(cwd, &args.input)?;
+        let preset = args.supports.as_deref().filter(|p| *p != "none");
+        let support_report = match preset {
+            Some(preset) => {
+                let replaced = slicecraft_application::resin::supports::remove_supports(&mut scene);
+                if !args.keep_position {
+                    center_scene(&mut scene);
+                }
+                let request = support_request(
+                    preset,
+                    &args.support_set,
+                    &[],
+                    &[],
+                    settings.layer_height,
+                    None,
+                    None,
+                    threads(args.threads),
+                )?;
+                let mut r =
+                    slicecraft_application::resin::supports::add_supports(&mut scene, &request)?;
+                r.replaced |= replaced;
+                Some(r)
+            }
+            None => {
+                if !args.support_set.is_empty() {
+                    bail!("support_set needs supports (light, medium, or heavy)");
+                }
+                if !args.keep_position {
+                    center_scene(&mut scene);
+                }
+                None
+            }
+        };
+        let built = usecase_project::build(&scene)?;
+        warnings.extend(usecase_project::warnings(&built, &machine.plate));
+        let min_cavity = args
+            .min_cavity
+            .unwrap_or(slicecraft_application::resin::cavities::MIN_VOLUME);
+        if !min_cavity.is_finite() || min_cavity < 0.0 {
+            bail!("min_cavity must be 0 or more mm³");
+        }
+        let cavities = (!args.no_cavity_check).then(|| {
+            usecase_project::check_cavities(
+                &built,
+                settings.layer_height,
+                CAVITY_PIXEL,
+                threads(args.threads),
+                min_cavity,
+            )
+        });
+        let replaced = output.exists();
+        let bytes = usecase_project::write(
+            &built,
+            &ChituboxFiles,
+            &SoftwareRenderer::default(),
+            &output,
+        )?;
+        let mut notes = written(&output, replaced);
+        let written_profile = match (made, &profile) {
+            (Some(mut made), Some(path)) => {
+                let had = path.exists();
+                profiles.write(&made, path)?;
+                notes.push_str(&written(path, had));
+                made.report.path = path.display().to_string();
+                Some(made.report)
+            }
+            _ => None,
+        };
+        let mut models = usecase_project::summarize(&built);
+        for (m, c) in models.iter_mut().zip(cavities.into_iter().flatten()) {
+            if c.count > 0 {
+                warnings.push(format!(
+                    "{}: {}",
+                    m.name,
+                    slicecraft_application::resin::cavities::summary(&c)
+                ));
+            }
+            m.cavities = Some(c);
+        }
+        let report = ProjectReport {
+            output: output.display().to_string(),
+            bytes,
+            printer: printer.id.to_string(),
+            models,
+            supports: support_report,
+            profile: written_profile,
+            settings,
+            warnings,
+        };
+        Ok(Outcome::report(&report, args.format.is_json(), || {
+            project_text(&report, &format!("{} {}", printer.vendor, printer.model))
+        })?
+        .after(&notes))
     })())
 }
 

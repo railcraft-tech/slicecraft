@@ -31,7 +31,7 @@ pub(super) fn printers() -> Vec<Printer> {
                     mirror_y: false,
                 },
                 machine_name: "Elegoo Saturn 4 Ultra 16K".into(),
-                formats: vec![ResinFormat::Goo, ResinFormat::Ctb],
+                formats: vec![ResinFormat::Goo],
                 mirrored: true,
                 tilt_vat: true,
                 tilt_seconds: TILT_CYCLE_SECONDS,

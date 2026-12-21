@@ -182,6 +182,42 @@ pub fn links(
     out
 }
 
+/// The dark pixels of a `width` x `height` layer as runs: every row's gaps
+/// between `runs` (sorted by row, then column), rows with nothing lit
+/// whole. Their regions are the empty space of the layer.
+pub fn gaps(runs: &[Run], width: u32, height: u32) -> Vec<Run> {
+    let mut out = Vec::with_capacity(runs.len() + height as usize);
+    let mut i = 0;
+    for y in 0..height {
+        let mut x = 0;
+        while i < runs.len() && runs[i].y < y {
+            i += 1;
+        }
+        while i < runs.len() && runs[i].y == y {
+            let r = runs[i];
+            if r.x0 > x {
+                out.push(Run { y, x0: x, x1: r.x0 });
+            }
+            x = x.max(r.x1);
+            i += 1;
+        }
+        if x < width {
+            out.push(Run {
+                y,
+                x0: x,
+                x1: width,
+            });
+        }
+    }
+    out
+}
+
+/// Whether `region` reaches the edge of a `width` x `height` layer.
+pub fn at_edge(region: &Region, width: u32, height: u32) -> bool {
+    let [x0, y0, x1, y1] = region.bounds;
+    x0 == 0 || y0 == 0 || x1 + 1 >= width || y1 + 1 >= height
+}
+
 /// Which regions of `current` rest on nothing in `below`.
 pub fn unsupported(below: &[Run], current: &[Run], labels: &[u32], count: usize) -> Vec<bool> {
     let below_labels = vec![0; below.len()];
@@ -261,5 +297,22 @@ mod tests {
         let island: Vec<_> = regions.iter().zip(&free).filter(|(_, f)| **f).collect();
         assert_eq!(island.len(), 1);
         assert_eq!(island[0].0.pixels, 4);
+    }
+
+    #[test]
+    fn gaps_are_the_dark_pixels_and_a_ring_holds_one_away_from_the_edge() {
+        let ring = layer(&["......", ".####.", ".#..#.", ".####.", "......"]);
+        let dark = gaps(&ring, 6, 5);
+        let lit: u32 = ring.iter().map(|r| r.x1 - r.x0).sum();
+        let empty: u32 = dark.iter().map(|r| r.x1 - r.x0).sum();
+        assert_eq!(lit + empty, 30);
+        let (_, regions) = regions(&dark);
+        // Diagonal neighbours join: the hole touches the outside only
+        // through the ring's corners, which are lit, so it stays apart.
+        assert_eq!(regions.len(), 2, "{regions:?}");
+        let inner: Vec<_> = regions.iter().filter(|r| !at_edge(r, 6, 5)).collect();
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0].pixels, 2);
+        assert_eq!(gaps(&[], 3, 2).len(), 2);
     }
 }

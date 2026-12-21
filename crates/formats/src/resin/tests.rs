@@ -34,17 +34,17 @@ fn job(plate: Plate, settings: ResinSettings) -> SliceJob {
 }
 
 #[test]
-fn both_formats_write_what_they_read() {
+fn goo_writes_what_it_reads() {
     let machine = printer::Catalog::built_in()
         .find("saturn4-ultra-16k")
         .unwrap()
         .clone();
     let plate = machine.resin().unwrap().plate;
     let mut settings = machine.resin().unwrap().defaults.clone();
-    // Bottom waits differ from the normal ones and must survive both formats.
+    // Bottom waits differ from the normal ones and must survive.
     settings.bottom_wait_before_cure = 8.0;
     settings.bottom_wait_after_cure = 3.0;
-    for format in [ResinFormat::Goo, ResinFormat::Ctb] {
+    for format in [ResinFormat::Goo] {
         let path = temp(&format!("round.{}", format.extension()));
         let job = job(plate, settings.clone());
         let store = ResinFileStore;
@@ -130,5 +130,14 @@ fn a_damaged_header_is_an_error_not_a_crash() {
     std::fs::write(&path, &bytes).unwrap();
     let err = store.open(&path).err().expect("refused");
     assert!(err.to_string().contains("cannot hold"), "{err}");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_ctb_is_refused_with_a_way_forward() {
+    let path = temp("old.ctb");
+    std::fs::write(&path, [7u8; 64]).unwrap();
+    let err = ResinFileStore.open(&path).err().expect("refused");
+    assert!(err.to_string().contains(".goo only"), "{err}");
     let _ = std::fs::remove_file(&path);
 }

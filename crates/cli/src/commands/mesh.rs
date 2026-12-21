@@ -26,6 +26,16 @@ pub struct InfoArgs {
     /// Overhangs: downward faces flatter than this many degrees from horizontal. Defaults to 30.
     #[arg(long)]
     pub overhang_angle: Option<f64>,
+    /// Slice each object for cavities: empty space closed in on every side, which traps resin.
+    #[arg(long)]
+    #[serde(default)]
+    pub cavities: bool,
+    /// Layer height and pixel of the cavity check, mm. Defaults to 0.05.
+    #[arg(long)]
+    pub cavity_resolution: Option<f64>,
+    /// Cavities smaller than this, mm³, are only counted. Defaults to 0.01.
+    #[arg(long)]
+    pub min_cavity: Option<f64>,
     /// human or json.
     #[arg(long, value_enum, default_value_t)]
     #[serde(default)]
@@ -221,7 +231,19 @@ pub fn parse_step(text: &str) -> Result<Step> {
 pub fn info(cwd: &Path, files: &Files, args: &InfoArgs) -> Outcome {
     Outcome::from_result((|| {
         let scene = files.scene(cwd, &args.input)?;
-        let report = mesh::report_at(&scene, args.overhang_angle.unwrap_or(30.0));
+        let mut report = mesh::report_at(&scene, args.overhang_angle.unwrap_or(30.0));
+        if args.cavities {
+            let step = args.cavity_resolution.unwrap_or(0.05);
+            let min = args
+                .min_cavity
+                .unwrap_or(slicecraft_application::resin::cavities::MIN_VOLUME);
+            if step.is_nan() || step <= 0.0 || !min.is_finite() || min < 0.0 {
+                bail!("cavity_resolution must be above 0 and min_cavity 0 or more");
+            }
+            report.cavities = mesh::cavities(&scene, step, step, super::args::threads(None), min);
+        } else if args.cavity_resolution.is_some() || args.min_cavity.is_some() {
+            bail!("cavity_resolution and min_cavity need cavities: true");
+        }
         Outcome::report(&report, args.format.is_json(), || {
             mesh::report_text(&report)
         })
@@ -330,7 +352,7 @@ fn refuse_slice_file(path: &Path) -> Result<()> {
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if matches!(ext.as_str(), "goo" | "ctb") {
+    if matches!(ext.as_str(), "goo" | "ctb" | "chitubox") {
         bail!(
             "{} is a slice file: its layers are pictures and cannot be measured or scaled. Use the STL or 3MF it was sliced from, then slice again",
             path.display()

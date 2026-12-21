@@ -8,7 +8,7 @@ slicecraft resin slice model.stl
 
 writes `model.goo` for the Elegoo Saturn 4 Ultra 16K. The model is centred on the plate (X = Y = 0 is the LCD centre) and dropped to Z = 0; `--keep-position` keeps its coordinates. All solid parts of a 3MF are sliced together. `--supports medium` (or light, heavy) adds supports first, as `resin supports` does.
 
-- `-o model.ctb` or `--file-format ctb` writes encrypted CTB, as Chitubox 1.9.6+ does.
+- CHITUBOX's `.ctb` is not supported: its current files are encrypted with CHITUBOX's key, which slicecraft does not carry. To print from CHITUBOX, write a project with `resin project` (below) and slice it there.
 - `--set key=value` changes a setting; `slicecraft resin settings` lists them with units.
 - `--threads N` limits the workers; the default is every core.
 
@@ -28,7 +28,7 @@ slicecraft mesh scale model.stl -o model-big.stl --fit bed
 
 `mesh scale` takes one size: `--scale 1.5` (or `150%`), `--width`, `--depth`, `--height`, `--longest` in mm, or `--fit X,Y,Z` / `--fit bed`. Proportions are kept; only `--scale 1,1,2` changes them. The model stays where it was, standing on the same spot. A binary STL is written record by record without building the mesh.
 
-A model that already has supports from `resin supports` is not scaled as a whole: tips, branches, and the pad would scale too. Scale the model (`--target` its objects), then run `resin supports` again. A slice file (`.goo`, `.ctb`) cannot be scaled: scale the model and slice it again.
+A model that already has supports from `resin supports` is not scaled as a whole: tips, branches, and the pad would scale too. Scale the model (`--target` its objects), then run `resin supports` again. A slice file (`.goo`) cannot be scaled: scale the model and slice it again.
 
 ## Supports
 
@@ -51,23 +51,50 @@ Then model and supports are sliced together for islands; islands that count get 
 
 Presets: `light` (0.3 mm tips, 2.6 mm apart), `medium` (0.4 mm, 2 mm), `heavy` (0.55 mm, 1.5 mm). `--set` changes any value; the output keeps the model and the supports (an object marked as supports) apart, and running `resin supports` on it again replaces them, the model staying where it was. `lift` must leave room for a head and a foot under the model; settings that make no sense (a tip thicker than its branch, NaN) are refused.
 
+## Cavities
+
+```text
+slicecraft mesh info model.stl --cavities
+```
+
+slices each object (0.05 mm pixels and layers; `--cavity-resolution` changes both) and lists its cavities: empty space the model closes in on every side. Resin poured in while printing stays trapped there, and CHITUBOX warns about it ("closed cavity", with a button to dig a hole). Each cavity has its volume, centre, box, and size. Specks under 0.01 mm³ (`--min-cavity`) are only counted: they are the rounding of tight creases and print solid. A side of one or two pixels or layers is a crack rather than a hollow.
+
+`resin project` runs the same check on every model with its supports, as it prints, reports it per model, and warns about models that have a cavity (`--no-cavity-check` skips it). Whether to drill a drain hole, fill the hollow, or leave it is decided per print.
+
+## Open it in CHITUBOX
+
+```text
+slicecraft resin supports model.stl -o model-supported.3mf
+slicecraft resin project model-supported.3mf -o model.chitubox
+slicecraft resin project model.stl --supports medium --set exposure=2.5
+```
+
+writes `model.chitubox`, a CHITUBOX project, and `model.cfgx`, a CHITUBOX profile. Open the project in CHITUBOX (File > Open) and print or slice it there:
+
+- Every object with printed parts is a model, where it is on the plate (the whole plate centred unless `--keep-position`).
+- Supports slicecraft made (`resin supports`, or `--supports` here) are CHITUBOX supports, not a mesh: each tip, pillar, joint ball, and base is one, and the pad is the model's raft, so CHITUBOX shows and edits them as its own. Each tree of supports belongs to the model its tips hold, so it moves with it; a pad shared by several models goes to the one with the most supports.
+- Supports from an STL (which welds touching pieces together) or made elsewhere come through as they are, as one support each.
+
+A CHITUBOX project holds no print settings: CHITUBOX keeps them in its profile for the printer. So the settings go into `model.cfgx`, a copy of the installed CHITUBOX profile for the printer (found in `~/.local/share/chitubox2_0`, or `$SLICECRAFT_CHITUBOX_CONFIG`) with the settings slicecraft slices with (the printer's, `slicecraft.yaml`'s, then `--set`) in a material named `slicecraft`. Import it once with Settings > Import Profile and pick the material `slicecraft`; import it again after changing settings. slicecraft never changes CHITUBOX's own files. Without CHITUBOX installed, give a profile exported from CHITUBOX with `--profile-template`; `--profile none` writes none. Settings CHITUBOX cannot take as they are (anti-aliasing 16 where it offers 2, 4, and 8) are noted in the report.
+
+The report lists every model with its position, size, and supports by kind, and warns about models in mid-air without supports and about a print that does not fit the plate.
+
 ## Look at a slice file
 
 ```text
 slicecraft resin info model.goo
-slicecraft resin info model.ctb --layers --format json
+slicecraft resin info model.goo --layers --format json
 slicecraft resin layer model.goo 120 -o layer-120.png
 slicecraft resin layer model.goo -1 -o top.png --crop auto --step 2
 slicecraft resin preview model.goo -o preview.png
 ```
 
-These read GOO v3 and CTB from any slicer (plain v2–v5 and encrypted). A full 16K layer PNG is 15120 x 6230; `--crop auto` keeps the lit area and `--step N` keeps every N-th pixel.
+These read GOO v3 from any slicer. A full 16K layer PNG is 15120 x 6230; `--crop auto` keeps the lit area and `--step N` keeps every N-th pixel.
 
 ## Change a slice file
 
 ```text
 slicecraft resin edit model.goo -o model-2.5s.goo --set exposure=2.5
-slicecraft resin edit model.ctb -o model.goo
 ```
 
 Each layer is decoded and encoded again. Exposures are recomputed from the settings unless `--keep-layer-exposure`. The layer height cannot change.

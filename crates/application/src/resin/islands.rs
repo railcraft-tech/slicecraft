@@ -7,13 +7,12 @@
 //! much of the model hangs on it, as PrusaSlicer follows small parts
 //! upward before it ignores them.
 
-use std::sync::atomic::{AtomicU32, Ordering};
-
 use serde::Serialize;
 use slicecraft_domain::geometry::Vec3;
 use slicecraft_domain::mesh::Mesh;
-use slicecraft_domain::resin::islands::{links, regions, samples, LayerRuns};
-use slicecraft_domain::resin::{cut_triangles, Plate, Rasterizer, SliceIndex};
+use slicecraft_domain::resin::islands::{links, regions, samples};
+
+use super::layers::Frame;
 
 /// One island: a region that starts in mid-air.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -79,7 +78,6 @@ pub fn islands(
     threads: usize,
     base: Option<f64>,
 ) -> IslandReport {
-    let b = mesh.bounds();
     let mut report = IslandReport {
         layer_height,
         pixel_mm,
@@ -87,137 +85,70 @@ pub fn islands(
         count: 0,
         islands: Vec::new(),
     };
-    if b.is_empty() || layer_height <= 0.0 || pixel_mm <= 0.0 {
+    let Some(frame) = Frame::new(mesh, layer_height, pixel_mm, base) else {
         return report;
-    }
-    // A plate of these pixels over the model, centred on it.
-    let c = [(b.min[0] + b.max[0]) / 2.0, (b.min[1] + b.max[1]) / 2.0];
-    let mut local = mesh.clone();
-    for v in &mut local.vertices {
-        v[0] = (f64::from(v[0]) - c[0]) as f32;
-        v[1] = (f64::from(v[1]) - c[1]) as f32;
-    }
-    let plate = Plate {
-        width_px: ((b.max[0] - b.min[0]) / pixel_mm).ceil() as u32 + 4,
-        height_px: ((b.max[1] - b.min[1]) / pixel_mm).ceil() as u32 + 4,
-        pixel_mm: [pixel_mm, pixel_mm],
-        height_mm: f64::INFINITY,
-        mirror_x: false,
-        mirror_y: false,
     };
-    let z0 = base.unwrap_or(b.min[2]).min(b.min[2]);
-    let layers = ((b.max[2] - z0) / layer_height).ceil().max(1.0) as u32;
-    report.layers = layers;
-    let z_of = |i: u32| z0 + (f64::from(i) + 0.5) * layer_height;
-    let to_mm = |px: f64, py: f64| {
-        [
-            (px - f64::from(plate.width_px) / 2.0) * pixel_mm + c[0],
-            (f64::from(plate.height_px) / 2.0 - py) * pixel_mm + c[1],
-        ]
-    };
-    let index = SliceIndex::new(&local);
-    // Batches of layers from a counter, so slow layers do not hold one thread.
-    const BATCH: u32 = 24;
-    let next = AtomicU32::new(0);
+    report.layers = frame.layers;
     let apart_px = 5.0 / pixel_mm;
     let long_px = 1.7 / pixel_mm;
-    let mut facts: Vec<(u32, Vec<LayerFacts>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads.clamp(1, 64))
-            .map(|_| {
-                let (index, plate, local, next) = (&index, &plate, &local, &next);
-                scope.spawn(move || {
-                    let mut out = Vec::new();
-                    let mut raster = Rasterizer::new(1);
-                    let mut edges = Vec::new();
-                    loop {
-                        let start = next.fetch_add(BATCH, Ordering::Relaxed);
-                        if start >= layers {
-                            break;
-                        }
-                        let end = (start + BATCH).min(layers);
-                        let mut cutter = index.cutter();
-                        let mut layer =
-                            |i: u32, cutter: &mut slicecraft_domain::resin::Cutter<'_, '_>| {
-                                edges.clear();
-                                let active = cutter.advance(z_of(i)).to_vec();
-                                cut_triangles(local, &active, z_of(i), plate, &mut edges);
-                                let mut runs = LayerRuns::default();
-                                raster.fill(&edges, plate.width_px, plate.height_px, &mut runs);
-                                let (labels, regs) = regions(&runs.0);
-                                (runs.0, labels, regs)
-                            };
-                        let mut below = if start > 0 {
-                            let (r, l, _) = layer(start - 1, &mut cutter);
-                            (r, l)
-                        } else {
-                            (Vec::new(), Vec::new())
-                        };
-                        let mut batch = Vec::new();
-                        for i in start..end {
-                            let (runs, labels, regs) = layer(i, &mut cutter);
-                            let pairs = links(&below.0, &below.1, &runs, &labels);
-                            let mut rests = vec![false; regs.len()];
-                            for (r, _) in &pairs {
-                                rests[*r as usize] = true;
-                            }
-                            let mut f = LayerFacts {
-                                pixels: regs.iter().map(|r| r.pixels).collect(),
-                                links: pairs,
-                                starts: Vec::new(),
-                            };
-                            if i > 0 {
-                                for (k, r) in regs.iter().enumerate() {
-                                    if rests[k] {
-                                        continue;
-                                    }
-                                    let [x, y] = to_mm(r.centre.0 + 0.5, r.centre.1 + 0.5);
-                                    let long = f64::from(r.bounds[2] - r.bounds[0])
-                                        .max(f64::from(r.bounds[3] - r.bounds[1]))
-                                        > long_px;
-                                    let pixels = if long {
-                                        samples(&runs, &labels, r, k as u32, apart_px)
-                                    } else {
-                                        vec![r.inside]
-                                    };
-                                    let points: Vec<Vec3> = pixels
-                                        .iter()
-                                        .map(|p| {
-                                            let [px, py] =
-                                                to_mm(f64::from(p.0) + 0.5, f64::from(p.1) + 0.5);
-                                            [px, py, z_of(i)]
-                                        })
-                                        .collect();
-                                    f.starts.push((
-                                        k as u32,
-                                        Island {
-                                            layer: i,
-                                            z: z_of(i),
-                                            x,
-                                            y,
-                                            inside: points[0],
-                                            points,
-                                            area: r.pixels as f64 * pixel_mm * pixel_mm,
-                                            volume: 0.0,
-                                        },
-                                    ));
-                                }
-                            }
-                            batch.push(f);
-                            below = (runs, labels);
-                        }
-                        out.push((start, batch));
-                    }
-                    out
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().expect("an island worker panicked"))
-            .collect()
-    });
-    facts.sort_by_key(|(start, _)| *start);
-    let facts: Vec<LayerFacts> = facts.into_iter().flat_map(|(_, f)| f).collect();
+    let facts: Vec<LayerFacts> = frame.scan(
+        threads,
+        |runs| {
+            let (labels, regs) = regions(&runs);
+            (runs, labels, regs)
+        },
+        |i, below, here| {
+            let (runs, labels, regs) = here;
+            let pairs = links(&below.0, &below.1, runs, labels);
+            let mut rests = vec![false; regs.len()];
+            for (r, _) in &pairs {
+                rests[*r as usize] = true;
+            }
+            let mut f = LayerFacts {
+                pixels: regs.iter().map(|r| r.pixels).collect(),
+                links: pairs,
+                starts: Vec::new(),
+            };
+            if i == 0 {
+                return f;
+            }
+            for (k, r) in regs.iter().enumerate() {
+                if rests[k] {
+                    continue;
+                }
+                let [x, y] = frame.to_mm(r.centre.0 + 0.5, r.centre.1 + 0.5);
+                let long = f64::from(r.bounds[2] - r.bounds[0])
+                    .max(f64::from(r.bounds[3] - r.bounds[1]))
+                    > long_px;
+                let pixels = if long {
+                    samples(runs, labels, r, k as u32, apart_px)
+                } else {
+                    vec![r.inside]
+                };
+                let points: Vec<Vec3> = pixels
+                    .iter()
+                    .map(|p| {
+                        let [px, py] = frame.to_mm(f64::from(p.0) + 0.5, f64::from(p.1) + 0.5);
+                        [px, py, frame.z_of(i)]
+                    })
+                    .collect();
+                f.starts.push((
+                    k as u32,
+                    Island {
+                        layer: i,
+                        z: frame.z_of(i),
+                        x,
+                        y,
+                        inside: points[0],
+                        points,
+                        area: r.pixels as f64 * pixel_mm * pixel_mm,
+                        volume: 0.0,
+                    },
+                ));
+            }
+            f
+        },
+    );
     // Up the layers: a region is held when it rests on a held region (the
     // first layer stands on the plate); regions that are not join the
     // structures they rest on.

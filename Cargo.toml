@@ -4,6 +4,7 @@ members = [
     "crates/domain",
     "crates/application",
     "crates/formats",
+    "crates/library",
     "crates/orca",
     "crates/render",
     "crates/cli",
@@ -36,9 +37,6 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.png]
-opt-level = 3
-
-[profile.dev.package.aes]
 opt-level = 3
 
 [profile.dev.package.sha2]

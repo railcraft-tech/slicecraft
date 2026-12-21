@@ -52,11 +52,10 @@ pub enum PrinterKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ResinFormat {
-    /// Elegoo's `.goo`.
+    /// Elegoo's `.goo`. CHITUBOX's `.ctb` is not supported: its newer
+    /// files are encrypted with CHITUBOX's key, which slicecraft does not
+    /// carry; `resin_project` writes a project CHITUBOX slices instead.
     Goo,
-    /// Chitubox `.ctb`, the encrypted container (magic 0x12FD0107) that
-    /// Chitubox 1.9.6 and later write. Plain CTB is read but not written.
-    Ctb,
 }
 
 impl ResinFormat {
@@ -64,7 +63,6 @@ impl ResinFormat {
     pub fn max_machine_name(self) -> usize {
         match self {
             Self::Goo => 31,
-            Self::Ctb => usize::MAX,
         }
     }
 
@@ -72,7 +70,6 @@ impl ResinFormat {
     pub fn max_pixels(self) -> u32 {
         match self {
             Self::Goo => u32::from(u16::MAX),
-            Self::Ctb => u32::MAX,
         }
     }
 
@@ -100,14 +97,12 @@ impl ResinFormat {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Goo => "goo",
-            Self::Ctb => "ctb",
         }
     }
 
     pub fn of_extension(ext: &str) -> Option<Self> {
         match ext.to_ascii_lowercase().as_str() {
             "goo" => Some(Self::Goo),
-            "ctb" => Some(Self::Ctb),
             _ => None,
         }
     }
@@ -124,7 +119,7 @@ pub struct ResinMachine {
     /// Formats the firmware reads, the preferred one first.
     pub formats: Vec<ResinFormat>,
     /// The LCD shows the image mirrored left to right. Files carry this as
-    /// a flag (CTB `ProjectorType`, GOO `MirrorX`); the image is stored as
+    /// a flag (GOO `MirrorX`); the image is stored as
     /// seen from above, not pre-mirrored.
     pub mirrored: bool,
     /// The vat tilts to peel, so the Z lift is vestigial. The firmware wants
@@ -421,7 +416,7 @@ impl ResinMachine {
             return Err("machine_name must not be empty".into());
         }
         if self.formats.is_empty() {
-            return Err("formats must name at least one of goo, ctb".into());
+            return Err("formats must name goo".into());
         }
         for (i, f) in self.formats.iter().enumerate() {
             if self.formats[..i].contains(f) {
@@ -609,11 +604,6 @@ mod tests {
         }
         assert!(p.check().unwrap_err().contains("at most 31 bytes"));
         if let PrinterKind::Resin(m) = &mut p.kind {
-            m.formats = vec![ResinFormat::Ctb];
-        }
-        p.check().unwrap();
-        if let PrinterKind::Resin(m) = &mut p.kind {
-            m.formats = vec![ResinFormat::Goo];
             m.machine_name = "Short".into();
             m.plate.width_px = 70_000;
             m.plate.pixel_mm[0] = 0.002;

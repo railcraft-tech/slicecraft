@@ -13,6 +13,7 @@ use self::output::Outcome;
 pub mod args;
 pub mod fdm;
 pub mod files;
+pub mod library;
 pub mod mcp;
 pub mod mesh;
 pub mod output;
@@ -208,14 +209,72 @@ fn registry() -> Vec<Tool> {
             run: |cwd, _, args: printers::ShowArgs| printers::show(cwd, &args),
         },
         tool! {
+            name: "library_providers",
+            description: "The online model libraries slicecraft downloads from (printables, makerworld, thingiverse, cults3d, meshy, printstash): each one's API address, what its credentials open, and which are set (environment SLICECRAFT_<PROVIDER>_<FIELD> or the secrets file), never their values.",
+            read_only: true,
+            returns: Returns::Data(data::<Vec<slicecraft_application::library::ProviderReport>>),
+            input_schema: schema(json!({"format": format_property()}), &[]),
+            run: |cwd, _, args: library::ProvidersArgs| library::providers(cwd, &args),
+        },
+        tool! {
+            name: "library_search",
+            description: "Search online model libraries for models matching words, all providers at once: Printables, MakerWorld, Thingiverse, Cults3D, a PrintStash server, and the user's own Meshy tasks. Each hit has PROVIDER:ID for library_files and library_fetch, title, author, page, thumbnail, and what the provider tells in a search (licence, size in mm, likes, downloads, price). Providers lacking a credential are skipped and say which; one failing provider is listed in errors, not fatal.",
+            read_only: true,
+            returns: Returns::Data(data::<slicecraft_application::library::SearchReport>),
+            input_schema: schema(
+                json!({
+                    "query": {"type": "string", "description": "Words to look for, for example \"cable clip\"."},
+                    "provider": {"type": "array", "items": {"type": "string"}, "description": "Providers to ask, for example [\"printables\", \"makerworld\"]. Defaults to every provider whose search has the credentials it needs."},
+                    "limit": {"type": "integer", "description": "Hits per provider, 1 to 50. Defaults to 10."},
+                    "format": format_property()
+                }),
+                &["query"],
+            ),
+            run: |cwd, _, args: library::SearchArgs| library::search(cwd, &args),
+        },
+        tool! {
+            name: "library_files",
+            description: "A model in an online library with its attributes and files: title, author, licence, page, thumbnail, size in mm, likes, downloads, price, description, tags, and print details where the provider gives them (layer height, nozzle, infill, supports, parts, print time, filament grams, materials, printer; per MakerWorld print profile too); each file's name and size. Takes a page URL (printables.com/model/..., makerworld.com/.../models/..., thingiverse.com/thing:..., cults3d.com/.../3d-model/..., a PrintStash /models/N) or PROVIDER:ID (meshy:TASK_ID). Printables and MakerWorld list without credentials.",
+            read_only: true,
+            returns: Returns::Data(data::<slicecraft_application::ports::RemoteModel>),
+            input_schema: schema(
+                json!({
+                    "model": {"type": "string", "description": "A model page URL, or PROVIDER:ID such as printables:123456, makerworld:40146, thingiverse:763622, cults3d:SLUG, meshy:TASK_ID, printstash:42."},
+                    "refresh": {"type": "boolean", "description": "Ask the provider again instead of answering from a reply cached in the last library.cache_hours (24 by default)."},
+                    "format": format_property()
+                }),
+                &["model"],
+            ),
+            run: |cwd, _, args: library::FilesArgs| library::files(cwd, &args),
+        },
+        tool! {
+            name: "library_fetch",
+            description: "Download a model's files from an online library into a directory: by default every model file, mesh or CAD (STL, 3MF, OBJ with MTL, AMF, PLY, GLB, glTF, FBX, STEP, IGES, ...); file patterns pick others (zip, G-code). Reports each file's path and whether slicecraft's tools read it (STL, 3MF), for mesh_info, resin_slice, or fdm_project next. Downloads need the provider's credentials (library_providers).",
+            read_only: false,
+            returns: Returns::Data(data::<slicecraft_application::library::FetchReport>),
+            input_schema: schema(
+                json!({
+                    "model": {"type": "string", "description": "A model page URL, or PROVIDER:ID as library_files takes it."},
+                    "output": {"type": "string", "description": "Directory for the files, relative to cwd. Defaults to <library.output in slicecraft.yaml, else models>/<provider>-<id>."},
+                    "file": {"type": "array", "items": {"type": "string"}, "description": "File name patterns (* and ?, any case), for example [\"*.stl\"] or [\"*\"] for every file. Defaults to every model file."},
+                    "format": format_property()
+                }),
+                &["model"],
+            ),
+            run: |cwd, _, args: library::FetchArgs| library::fetch(cwd, &args),
+        },
+        tool! {
             name: "mesh_info",
-            description: "Size, bounds, volume, area, triangle count, and whether an STL or 3MF is closed (open, non-manifold, flipped edges, shells), per object; its shells with bounds; and its overhangs: faces that need supports and points that start in mid-air.",
+            description: "Size, bounds, volume, area, triangle count, and whether an STL or 3MF is closed (open, non-manifold, flipped edges, shells), per object; its shells with bounds; its overhangs: faces that need supports and points that start in mid-air; and with cavities, empty space closed in on every side that traps resin.",
             read_only: true,
             returns: Returns::Data(data::<slicecraft_application::mesh::SceneReport>),
             input_schema: schema(
                 json!({
                     "input": {"type": "string", "description": "An STL or 3MF file, relative to cwd; in scripts also mem:NAME."},
                     "overhang_angle": {"type": "number", "description": "Overhangs are downward faces flatter than this many degrees from horizontal. Defaults to 30, OrcaSlicer's support_threshold_angle."},
+                    "cavities": {"type": "boolean", "description": "Also slice each object for cavities: empty space it closes in on every side, where resin is trapped while printing (CHITUBOX warns of it). Reports per object how many, their volume, centre, box, and size, and counts specks under min_cavity apart. About a second for a million-triangle figure."},
+                    "cavity_resolution": {"type": "number", "description": "Layer height and pixel of the cavity check, mm. Defaults to 0.05; smaller finds thinner cracks, slower."},
+                    "min_cavity": {"type": "number", "description": "Cavities smaller than this many mm³ are only counted, as specks in tight creases that print solid. Defaults to 0.01."},
                     "format": format_property()
                 }),
                 &["input"],
@@ -319,15 +378,15 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "resin_slice",
-            description: "Slice an STL or 3MF for a resin printer into .goo or .ctb (encrypted CTB, as Chitubox 1.9.6+ writes). The model is centred on the plate and dropped to Z = 0 unless keep_position. Anti-aliased, multi-threaded, streamed layer by layer. Does not add supports.",
+            description: "Slice an STL or 3MF for a resin printer into .goo (CHITUBOX .ctb is not supported: use resin_project to print from CHITUBOX). The model is centred on the plate and dropped to Z = 0 unless keep_position. Anti-aliased, multi-threaded, streamed layer by layer. Does not add supports.",
             read_only: false,
             returns: Returns::Data(data::<resin::SliceReport>),
             input_schema: schema(
                 json!({
                     "input": {"type": "string", "description": "An STL or 3MF file."},
-                    "output": {"type": "string", "description": "The .goo or .ctb file. Defaults to the input name with the format's extension."},
+                    "output": {"type": "string", "description": "The .goo file. Defaults to the input name with .goo."},
                     "printer": {"type": "string", "description": "Printer id. Defaults to resin.printer in slicecraft.yaml, then saturn4-ultra-16k."},
-                    "file_format": {"type": "string", "enum": ["goo", "ctb"], "description": "Defaults to the output extension, then the printer's first format (goo for the Saturn 4 Ultra 16K)."},
+                    "file_format": {"type": "string", "enum": ["goo"], "description": "goo, the only format slicecraft writes."},
                     "set": set_property(),
                     "keep_position": {"type": "boolean", "description": "Keep the model's coordinates: plate centre is X = Y = 0."},
                     "threads": {"type": "integer", "description": "Worker threads. Defaults to every core."},
@@ -379,13 +438,38 @@ fn registry() -> Vec<Tool> {
             run: |cwd, files, args: resin::SupportsArgs| resin::supports(cwd, files, &args),
         },
         tool! {
+            name: "resin_project",
+            description: "Write a CHITUBOX project (.chitubox) to open in CHITUBOX and print: every printed object a model where it is on the plate (centred unless keep_position), and slicecraft's supports (resin_supports output, or supports here) as CHITUBOX supports, each model with its own: tips, pillars, joints, bases, and the pad as a raft. CHITUBOX projects hold no print settings, so beside it goes a CHITUBOX profile (.cfgx) made from the installed CHITUBOX's profile for the printer with slicecraft's settings as material 'slicecraft', to import once with Settings > Import Profile. Never changes CHITUBOX's own files.",
+            read_only: false,
+            returns: Returns::Data(data::<resin::ProjectReport>),
+            input_schema: schema(
+                json!({
+                    "input": {"type": "string", "description": "An STL or 3MF file; in scripts also mem:NAME. Supports slicecraft added (the object resin_supports marks as its supports) become CHITUBOX supports; every other object with printed parts is a model."},
+                    "output": {"type": "string", "description": "The project, ending in .chitubox. Defaults to the input name with .chitubox."},
+                    "printer": {"type": "string", "description": "Printer id. Defaults to resin.printer in slicecraft.yaml, then saturn4-ultra-16k."},
+                    "set": set_property(),
+                    "keep_position": {"type": "boolean", "description": "Keep the models' coordinates (plate centre is X = Y = 0) instead of centring them on the plate."},
+                    "supports": {"type": "string", "enum": ["none", "light", "medium", "heavy"], "description": "Add supports first, as resin_supports does (replacing supports the input has). Defaults to none: the input's supports, if any, as they are."},
+                    "support_set": {"type": "array", "items": {"type": "string"}, "description": "Support settings as KEY=VALUE over the preset, for example [\"tip_diameter=0.35\", \"lift=3\"]. resin_supports lists the keys."},
+                    "profile": {"type": "string", "description": "The CHITUBOX profile with the print settings, ending in .cfgx. Defaults to the output name with .cfgx; none writes no profile."},
+                    "profile_template": {"type": "string", "description": "A CHITUBOX profile (.cfgx, from CHITUBOX's Settings > Export single profile) to make the profile from. Defaults to the installed CHITUBOX's profile for the printer (in ~/.local/share/chitubox2_0, or $SLICECRAFT_CHITUBOX_CONFIG)."},
+                    "threads": {"type": "integer", "description": "Worker threads for supports and the cavity check. Defaults to every core."},
+                    "no_cavity_check": {"type": "boolean", "description": "Skip the cavity check. By default every model with its supports is sliced (0.05 mm pixels, the print's layer height) for cavities: empty space closed in on every side, which traps resin and which CHITUBOX warns about. Each model reports its cavities (volume, centre, box, size) and a warning names models that have any; decide per print whether to drill a drain hole, fill it, or leave it."},
+                    "min_cavity": {"type": "number", "description": "Cavities smaller than this many mm³ are only counted, as specks in tight creases that print solid. Defaults to 0.01."},
+                    "format": format_property()
+                }),
+                &["input"],
+            ),
+            run: |cwd, files, args: resin::ProjectArgs| resin::project(cwd, files, &args),
+        },
+        tool! {
             name: "resin_info",
-            description: "Read a .goo or .ctb file: printer, resolution, layer count, exposure, waits, lift, anti-aliasing, print time, and resin volume. layers adds a per-layer table.",
+            description: "Read a .goo file: printer, resolution, layer count, exposure, waits, lift, anti-aliasing, print time, and resin volume. layers adds a per-layer table.",
             read_only: true,
             returns: Returns::Data(data::<resin::InfoReport>),
             input_schema: schema(
                 json!({
-                    "input": {"type": "string", "description": "A .goo or .ctb file."},
+                    "input": {"type": "string", "description": "A .goo file."},
                     "layers": {"type": "boolean", "description": "Also list every layer's z, exposure, and encoded size."},
                     "format": format_property()
                 }),
@@ -395,12 +479,12 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "resin_layer",
-            description: "One layer of a .goo or .ctb as a greyscale PNG. Inline output crops to the lit area and shrinks to 2048 px unless crop and step say otherwise.",
+            description: "One layer of a .goo as a greyscale PNG. Inline output crops to the lit area and shrinks to 2048 px unless crop and step say otherwise.",
             read_only: false,
             returns: Returns::Picture,
             input_schema: schema(
                 json!({
-                    "input": {"type": "string", "description": "A .goo or .ctb file."},
+                    "input": {"type": "string", "description": "A .goo file."},
                     "index": {"type": "integer", "description": "Layer from 0; negative counts from the top, -1 is the last."},
                     "output": image_output("<name>-layer-<index>.png"),
                     "step": {"type": "integer", "description": "Keep every n-th pixel."},
@@ -412,12 +496,12 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "resin_preview",
-            description: "The preview picture stored in a .goo or .ctb file, as PNG.",
+            description: "The preview picture stored in a .goo file, as PNG.",
             read_only: false,
             returns: Returns::Picture,
             input_schema: schema(
                 json!({
-                    "input": {"type": "string", "description": "A .goo or .ctb file."},
+                    "input": {"type": "string", "description": "A .goo file."},
                     "output": image_output("<name>-preview.png"),
                     "which": {"type": "string", "enum": ["large", "small"], "description": "Defaults to large."}
                 }),
@@ -427,14 +511,14 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "resin_edit",
-            description: "Write a copy of a .goo or .ctb with changed settings (exposure, waits, bottom layers, PWM, ...) or in the other format. Layers are re-encoded one at a time; layer_height cannot change.",
+            description: "Write a copy of a .goo with changed settings (exposure, waits, bottom layers, PWM, ...). Layers are re-encoded one at a time; layer_height cannot change.",
             read_only: false,
             returns: Returns::Data(data::<slicecraft_domain::resin::SliceSummary>),
             input_schema: schema(
                 json!({
-                    "input": {"type": "string", "description": "A .goo or .ctb file."},
+                    "input": {"type": "string", "description": "A .goo file."},
                     "output": {"type": "string", "description": "The new file; its extension picks the format."},
-                    "file_format": {"type": "string", "enum": ["goo", "ctb"]},
+                    "file_format": {"type": "string", "enum": ["goo"], "description": "goo, the only format."},
                     "set": set_property(),
                     "keep_layer_exposure": {"type": "boolean", "description": "Keep per-layer exposures from the file."},
                     "format": format_property()
@@ -914,7 +998,7 @@ printers:
     model: Tiny
     plate: { width_px: 1000, height_px: 500, pixel_mm: [0.05, 0.05], height_mm: 40 }
     machine_name: Test Tiny
-    formats: [ctb]
+    formats: [goo]
     mirrored: false
     tilt_vat: false
     tilt_seconds: 0
@@ -961,9 +1045,9 @@ resin:
 
         run(
             "resin_slice",
-            json!({"input": "cube.stl", "output": "cube.ctb"}),
+            json!({"input": "cube.stl", "output": "cube.goo"}),
         );
-        let info = run("resin_info", json!({"input": "cube.ctb"}));
+        let info = run("resin_info", json!({"input": "cube.goo"}));
         assert_eq!(info["machine_name"], "Test Tiny");
         assert_eq!(info["plate"]["width_px"], 1000);
         assert_eq!(info["settings"]["layer_height"], 0.1);
@@ -1031,6 +1115,170 @@ fdm:
         );
         let gcode = std::fs::read_to_string(dir.join("p.gcode")).unwrap();
         assert!(gcode.contains("; thumbnail begin 64x64 "), "{gcode}");
+    }
+
+    #[test]
+    fn library_fetch_downloads_model_files_with_the_secrets_file() {
+        use slicecraft_library::test_server::Server;
+        let server = Server::start();
+        server.get(
+            "/api/v1/models/42",
+            json!({"id": 42, "name": "Bracket", "files": [
+                {"id": 1, "original_filename": "bracket.stl", "size_bytes": 5},
+                {"id": 2, "original_filename": "../bracket.obj", "size_bytes": 3},
+                {"id": 3, "original_filename": "notes.pdf", "size_bytes": 3}]}),
+        );
+        server.file("/api/v1/files/1/download", b"solid");
+        server.file("/api/v1/files/2/download", b"v 0");
+        let dir = super::output::ScratchDir::new("library-fetch");
+        std::fs::write(dir.join("slicecraft.yaml"), "library: { output: dl }\n").unwrap();
+        let keys = json!({"printstash": {"api_key": "psm_k", "url": server.url("")}}).to_string();
+        std::fs::write(dir.join("keys.json"), &keys).unwrap();
+        // Only this test reads these variables: the secrets file, and the
+        // cache kept out of the user's.
+        std::env::set_var(
+            slicecraft_application::library::SECRETS_ENV,
+            dir.join("keys.json"),
+        );
+        std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
+        let run = |name: &str, args: Value| {
+            let tool = tools().iter().find(|t| t.name == name).unwrap();
+            let mut args = args.as_object().unwrap().clone();
+            args.insert("cwd".into(), json!(&*dir));
+            args.insert("format".into(), json!("json"));
+            (tool.run)(&Value::Object(args), &super::Files::DISK)
+                .deliver(super::output::Frontend::Mcp)
+        };
+
+        let out = run("library_providers", json!({}));
+        let providers: Value = serde_json::from_str(&out.stdout).unwrap();
+        let stash = providers
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "printstash")
+            .unwrap();
+        assert_eq!(
+            stash["credentials"][0],
+            json!({"field": "api_key", "env": "SLICECRAFT_PRINTSTASH_API_KEY", "set": true})
+        );
+        assert!(!out.stdout.contains("psm_k"));
+
+        let model = format!("{}/models/42", server.url(""));
+        let out = run("library_files", json!({"model": model}));
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        let listed: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(listed["files"].as_array().unwrap().len(), 3);
+        assert_eq!(listed["title"], "Bracket");
+        // The reply is kept, owner-only, in the cache.
+        let kept = dir.join("cache/slicecraft/library/printstash");
+        assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1);
+
+        server.get(
+            "/api/v1/models/page?q=bracket&sort=relevance&limit=10",
+            json!({"items": [{"id": 42, "name": "Bracket"}]}),
+        );
+        let out = run(
+            "library_search",
+            json!({"query": "bracket", "provider": ["printstash"]}),
+        );
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        let found: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(found["hits"][0]["id"], "42");
+
+        let out = run("library_fetch", json!({"model": "printstash:42"}));
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        let target = dir.join("dl/printstash-42");
+        assert_eq!(report["directory"], json!(target.display().to_string()));
+        let files = report["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            (files[0]["readable"].clone(), files[1]["readable"].clone()),
+            (json!(true), json!(false))
+        );
+        assert_eq!(std::fs::read(target.join("bracket.stl")).unwrap(), b"solid");
+        assert_eq!(std::fs::read(target.join("bracket.obj")).unwrap(), b"v 0");
+        assert!(out.stderr.contains("Wrote"), "{}", out.stderr);
+
+        let out = run(
+            "library_fetch",
+            json!({"model": "printstash:42", "file": ["*.zip"]}),
+        );
+        assert!(
+            out.code != 0 && out.stderr.contains("notes.pdf"),
+            "{}",
+            out.stderr
+        );
+        // Never over the secrets file it reads.
+        server.get(
+            "/api/v1/models/43",
+            json!({"id": 43, "name": "Keys", "files": [{"id": 1, "original_filename": "keys.json"}]}),
+        );
+        let out = run(
+            "library_fetch",
+            json!({"model": "printstash:43", "output": ".", "file": ["*"]}),
+        );
+        assert!(
+            out.stderr.contains("which this command reads"),
+            "{}",
+            out.stderr
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("keys.json")).unwrap(),
+            keys
+        );
+        // Nor over the project file.
+        server.get(
+            "/api/v1/models/44",
+            json!({"id": 44, "name": "Y", "files": [{"id": 1, "original_filename": "slicecraft.yaml"}]}),
+        );
+        let out = run(
+            "library_fetch",
+            json!({"model": "printstash:44", "output": ".", "file": ["*"]}),
+        );
+        assert!(
+            out.stderr.contains("which this command reads"),
+            "{}",
+            out.stderr
+        );
+
+        // A failure part way keeps what was written and says so; a first
+        // failure leaves no empty directory.
+        server.get(
+            "/api/v1/models/45",
+            json!({"id": 45, "name": "Half", "files": [
+                {"id": 1, "original_filename": "a.stl"},
+                {"id": 9, "original_filename": "b.stl"}]}),
+        );
+        let out = run("library_fetch", json!({"model": "printstash:45"}));
+        let half = dir.join("dl/printstash-45");
+        assert_eq!(out.code, 1);
+        assert!(
+            out.stderr.contains("Wrote") && out.stderr.contains("HTTP 404"),
+            "{}",
+            out.stderr
+        );
+        let names: Vec<_> = std::fs::read_dir(&half)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["a.stl"]);
+        server.get(
+            "/api/v1/models/46",
+            json!({"id": 46, "name": "None", "files": [{"id": 9, "original_filename": "c.stl"}]}),
+        );
+        assert_eq!(
+            run("library_fetch", json!({"model": "printstash:46"})).code,
+            1
+        );
+        assert!(!dir.join("dl/printstash-46").exists());
+        let out = run("library_fetch", json!({"model": "nowhere:1"}));
+        assert!(
+            out.stderr.contains("Providers: printables"),
+            "{}",
+            out.stderr
+        );
     }
 
     #[test]

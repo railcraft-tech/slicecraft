@@ -10,13 +10,17 @@
 |---|---|---|
 | `printers_list` | yes | Printers, built in and from `printers:` in `slicecraft.yaml` (`source`): resin LCD and formats, FDM volume and slots |
 | `printers_show` | yes | One printer, including slicer preset names, thumbnails, keep-out areas, and the tilt vat |
-| `mesh_info` | yes | Size, bounds, volume, area, closed-mesh check per object; shells with bounds; overhangs (`overhang_angle`): area and points that start in mid-air |
+| `library_providers` | yes | Online model libraries (printables, makerworld, thingiverse, cults3d, meshy, printstash): API address, what the credentials open, which are set (never their values) |
+| `library_search` | yes | Models matching `query` across providers at once (`provider`, `limit` per provider): `PROVIDER:ID`, title, author, page, thumbnail, licence, size, likes, downloads, price; `skipped` providers lacking a credential, `errors` per provider |
+| `library_files` | yes | A model (`model`: page URL or `PROVIDER:ID`): title, author, licence, page, thumbnail, counts, price, description, tags, print details (layer height, nozzle, infill, supports, parts, time, filament, materials, printer), files with sizes and per-profile print details; cached replies up to `library.cache_hours`, `refresh` asks again |
+| `library_fetch` | no | Download a model's files into `output` (default `<library.output>/<provider>-<id>`): every model file (STL, 3MF, OBJ, STEP, GLB, ...) unless `file` patterns pick others; each with `readable` (STL, 3MF) |
+| `mesh_info` | yes | Size, bounds, volume, area, closed-mesh check per object; shells with bounds; overhangs (`overhang_angle`): area and points that start in mid-air; `cavities: true` slices each object for cavities (empty space closed in on every side, which traps resin): volume, centre, box, size (`cavity_resolution`, `min_cavity`) |
 | `mesh_size` | yes | Width, depth, height of the model, each object (and the scale the slicer shows), each part; whether it fits a printer (`printer`) and the largest uniform scale that does. Reads vertices only |
 | `mesh_transform` | no | `step`: `scale=2`, `rotate=0,0,90`, `translate=…`, `mirror=x`, `center`, `drop`, into a new file |
 | `mesh_scale` | no | One size: `scale` (1.5, `150%`, `1,1,2`), `width`, `depth`, `height`, `longest` (mm), or `fit` (`X,Y,Z` or `bed`); `target` objects or parts (each alone, or `together`), `pivot` (`bottom`, `center`), `arrange`; proportions kept, into a new file |
 | `mesh_convert` | no | STL ↔ 3MF; `part` exports one object or part (any type) in `plate` or `object` frame; `parts: all` includes modifiers and blockers |
 | `mesh_render` | no (writes the PNG unless `output` is `inline`) | Shaded PNG in slot colours (`view` iso, top, bottom, front, back, left, right; `size`); the notes print the frame (mm per pixel, corner), `origin` and `mm_per_px` fix it; `grid` labelled mm lines; `paint` previews `fdm_paint` ops; `show` supports, seam, or overhangs |
-| `resin_slice` | no | STL/3MF → `.goo` / `.ctb`; `set: ["exposure=2.5"]`, `printer`, `keep_position`, `threads`; `supports` light/medium/heavy with `support_set` adds supports first |
+| `resin_slice` | no | STL/3MF → `.goo`; `set: ["exposure=2.5"]`, `printer`, `keep_position`, `threads`; `supports` light/medium/heavy with `support_set` adds supports first |
 | `resin_info` | yes | Slice file header, settings, time, resin; `layers` for the per-layer table |
 | `resin_layer` | no (writes the PNG unless `output` is `inline`) | One layer as PNG; negative `index` from the top; `crop` auto/full/box; `step` |
 | `resin_preview` | no (writes the PNG unless `output` is `inline`) | The stored preview |
@@ -24,6 +28,7 @@
 | `resin_settings` | yes | Setting keys, values, and units |
 | `resin_islands` | yes | Regions that start in mid-air per layer: layer, height, centre, area (`layer_height`, `pixel`) |
 | `resin_supports` | no | The model centred, lifted above a pad, and held by a tree of supports (`preset` light/medium/heavy, `set`, extra `points`, `remove`); checked for islands; 3MF, STL, or `mem:` |
+| `resin_project` | no | CHITUBOX project `.chitubox`: one model per object where it is (centred unless `keep_position`), slicecraft's supports as CHITUBOX supports per model (tips, pillars, joints, bases, pad as raft), `supports` to add them first; and a CHITUBOX profile `.cfgx` (`profile`, `profile_template`) with the print settings (`set`) as material `slicecraft`; every model with its supports checked for cavities (each model's `cavities`, and a warning naming models that have any; `no_cavity_check`, `min_cavity`) |
 | `fdm_project` | no | Project 3MF: `FILE[@SLOT][:TYPE]` objects, `NAME=PART + PART` multi-part objects, `objects` structured, `filament` slots (`MATERIAL:COLOR[:PRESET]`), `template` or stock `nozzle`/`process`, arranged; warnings |
 | `fdm_settings` | no | Other settings on a project, objects kept: `template`, `nozzle`, `process`, `filament`, `set`, `keep`; supports: `supports` (off, normal, tree, normal-manual, tree-manual), `support_angle`, `support_on_plate_only`, `support_slot`, `interface_slot` |
 | `fdm_info` | yes | Key settings, slots, objects, parts with types and overrides, paint, warnings; `diff` against another project |

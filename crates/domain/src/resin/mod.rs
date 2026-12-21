@@ -9,6 +9,7 @@ pub mod islands;
 pub mod job;
 pub mod plan;
 pub mod plate;
+pub mod project;
 pub mod raster;
 pub mod settings;
 pub mod slice;

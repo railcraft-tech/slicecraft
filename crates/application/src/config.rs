@@ -1,6 +1,6 @@
 //! `slicecraft.yaml`: the project file. Project printers, defaults for
-//! printers, settings, and filaments, and named scripts. Every key is
-//! optional.
+//! printers, settings, and filaments, named scripts, and model libraries.
+//! Every key is optional.
 
 use std::collections::BTreeMap;
 
@@ -27,6 +27,22 @@ pub struct Config {
     /// Scripts `script run --name` runs.
     #[serde(default)]
     pub scripts: BTreeMap<String, NamedScript>,
+    #[serde(default)]
+    pub library: LibraryConfig,
+}
+
+/// Online model libraries. Credentials and provider addresses never go
+/// here: a project file from someone else could send them elsewhere. They
+/// are in the environment or the user's secrets file.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryConfig {
+    /// Where downloads go, relative to the project directory; defaults to
+    /// `library::DEFAULT_OUTPUT`.
+    pub output: Option<String>,
+    /// How long `library_files` may answer from cached replies, hours;
+    /// defaults to `library::DEFAULT_CACHE_HOURS`, 0 turns the cache off.
+    pub cache_hours: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -34,7 +50,7 @@ pub struct Config {
 pub struct ResinConfig {
     /// Printer id; defaults to the Saturn 4 Ultra 16K.
     pub printer: Option<String>,
-    /// `goo` or `ctb`; defaults to the printer's first format.
+    /// `goo`, the only format; defaults to the printer's first format.
     pub format: Option<String>,
     /// Setting overrides by name, as `resin_settings` lists them.
     #[serde(default)]
@@ -84,6 +100,25 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
             .map_err(|e| format!("slicecraft.yaml printers.{id}: {e}"))?;
     }
     config.printers = catalog;
+    if let Some(output) = &config.library.output {
+        let path = std::path::Path::new(output);
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "slicecraft.yaml library.output: '{output}' must be a directory inside the project"
+            ));
+        }
+    }
+    if let Some(hours) = config.library.cache_hours {
+        if !(0.0..=24.0 * 365.0).contains(&hours) {
+            return Err(format!(
+                "slicecraft.yaml library.cache_hours: {hours} is not 0 to 8760"
+            ));
+        }
+    }
     Ok(config)
 }
 
@@ -274,6 +309,20 @@ scripts:
         assert_eq!(c.fdm.filaments[1].color.hex(), "#000000");
         assert_eq!(c.scripts["plate"].file, "scripts/plate.rhai");
         assert!(parse_config("resn: {}").is_err());
+        let library = parse_config("library: { output: dl, cache_hours: 2 }")
+            .unwrap()
+            .library;
+        assert_eq!(library.output.as_deref(), Some("dl"));
+        assert_eq!(library.cache_hours, Some(2.0));
+        let e = parse_config("library: { cache_hours: -1 }").unwrap_err();
+        assert!(e.contains("cache_hours"), "{e}");
+        for outside in ["/tmp/x", "../x", "a/../../x"] {
+            let e = parse_config(&format!("library: {{ output: \"{outside}\" }}")).unwrap_err();
+            assert!(e.contains("inside the project"), "{e}");
+        }
+        // Addresses and credentials are the user's, not the project's.
+        let e = parse_config("library: { providers: { thingiverse: { url: x } } }").unwrap_err();
+        assert!(e.contains("unknown field `providers`"), "{e}");
         assert!(parse_config("").unwrap().scripts.is_empty());
     }
 

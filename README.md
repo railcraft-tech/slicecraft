@@ -1,28 +1,37 @@
-# slicecraft
+SliceCraft
+==========
+
+MCP server & CLI toolbox to work with Resin and FDM prints. Designed as Agent-Native integration to improve workflows with Chitubox and Elegoo Slicers.
+Operates with a lightning speed on `.goo`, `.stl`, `.3mf` and `.chitubox` files.
+
+**Features:**
+- Painting the model areas in FDM (multi-color FDM)
+- Generating slicer projects
+- Resizing models
+- Adding supports, rotating models
+- Agent can export preview screenshots of his work
+- Internal scripting for lightning-speed in-memory batch operations on models
+- Downloads models from various public & private libraries
 
 Prepare 3D prints yourself with the CLI, or hand them over to an AI agent through the built-in MCP server. Script longer jobs in Rhai, where every command is a function.
-
-slicecraft is a single fast Rust binary:
-
-- **Resin slicing** in Rust for the **Elegoo Saturn 4 Ultra 16K**: STL/3MF to `.goo` or encrypted `.ctb`, with anti-aliasing, multi-threaded and streamed layer by layer. A 1-million-triangle, 1600-layer model slices at 16K in about 1.2 s with about 60 MB of memory on 8 cores.
-- **Resin slice files**: read GOO and CTB (plain v2–v5 and encrypted), show settings, export any layer or the preview as PNG, change exposure and waits, convert GOO ↔ CTB.
-- **Multi-colour FDM projects** for the **Elegoo Centauri Carbon 2** with the 4-slot CANVAS: build OrcaSlicer/ElegooSlicer project 3MFs from multi-part objects (inlays, modifiers, support blockers) on filament slots, with settings from the user's saved project or the slicer's stock presets for any nozzle; edit parts and per-object settings, paint colour bands, check the plate, and slice headless with the installed slicer for time and filament per slot.
-- **Models**: size, volume, and closed-mesh checks, transforms, STL ↔ 3MF, shaded renders.
-- **Agents see pictures**: renders, layers, and previews come back over MCP as images.
 
 ## Commands
 
 ```text
 slicecraft printers list
 slicecraft printers show saturn4-ultra-16k
+slicecraft library search "cable clip"                # Printables, MakerWorld, ... at once
+slicecraft library files printables:3161               # attributes, print details, files
+slicecraft library fetch makerworld:40146              # models/makerworld-40146/ (needs its token)
 slicecraft mesh info model.stl
 slicecraft mesh transform model.stl -o placed.3mf --step rotate=0,0,90 --step scale=50% --step drop
 slicecraft mesh render model.3mf -o model.png --view iso
 slicecraft resin slice model.stl                      # model.goo for the Saturn 4 Ultra 16K
-slicecraft resin slice model.stl -o model.ctb --set exposure=2.5 --set bottom_layers=6
+slicecraft resin slice model.stl -o model.goo --set exposure=2.5 --set bottom_layers=6
+slicecraft resin project model.stl --supports medium   # model.chitubox + model.cfgx for CHITUBOX
 slicecraft resin info model.goo --layers
 slicecraft resin layer model.goo -1 -o top.png --crop auto
-slicecraft resin edit model.goo -o model.ctb --set exposure=2.1
+slicecraft resin edit model.goo -o model-2.1s.goo --set exposure=2.1
 slicecraft resin settings
 slicecraft fdm project "Lid=lid.stl@1 + inlay.stl@2" "Bottom=bottom.stl@1 + blocker.stl:support_blocker" --nozzle 0.4 -o plate.3mf
 slicecraft fdm project saved-in-slicer.3mf --template my-settings.3mf --filament PLA:black PLA:white -o plate.3mf
@@ -81,6 +90,10 @@ make test
 - [User guide](docs/user-guide/README.md)
 - [Architecture](ARCHITECTURE.md)
 - [Plans](context/plans/)
+
+## Sponsorship
+
+Sponsored by Railcraft.tech
 
 ## Licence
 

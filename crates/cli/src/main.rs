@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 
 use crate::commands::files::Files;
 use crate::commands::output::{Frontend, Outcome};
-use crate::commands::{fdm, mesh, printers, resin, script as script_cmd, skills};
+use crate::commands::{fdm, library, mesh, printers, resin, script as script_cmd, skills};
 
 mod commands;
 mod script;
@@ -34,12 +34,17 @@ enum Command {
         #[command(subcommand)]
         kind: PrintersKind,
     },
+    /// Models from online libraries: Printables, MakerWorld, Thingiverse, Cults3D, Meshy, PrintStash.
+    Library {
+        #[command(subcommand)]
+        kind: LibraryKind,
+    },
     /// STL and 3MF models.
     Mesh {
         #[command(subcommand)]
         kind: MeshKind,
     },
-    /// Resin printing: slice to .goo or .ctb and work with slice files.
+    /// Resin printing: slice to .goo, work with slice files, and write CHITUBOX projects.
     Resin {
         #[command(subcommand)]
         kind: ResinKind,
@@ -72,6 +77,18 @@ enum PrintersKind {
 }
 
 #[derive(Subcommand)]
+enum LibraryKind {
+    /// The libraries, their addresses, and which credentials are set.
+    Providers(library::ProvidersArgs),
+    /// Models matching words, across libraries.
+    Search(library::SearchArgs),
+    /// A model and its files.
+    Files(library::FilesArgs),
+    /// Download a model's files.
+    Fetch(library::FetchArgs),
+}
+
+#[derive(Subcommand)]
 enum MeshKind {
     /// Size, volume, and whether the mesh is closed.
     Info(mesh::InfoArgs),
@@ -89,7 +106,7 @@ enum MeshKind {
 
 #[derive(Subcommand)]
 enum ResinKind {
-    /// Slice a model into a .goo or .ctb file.
+    /// Slice a model into a .goo file.
     Slice(resin::SliceArgs),
     /// What a slice file holds.
     Info(resin::InfoArgs),
@@ -105,6 +122,8 @@ enum ResinKind {
     Islands(resin::IslandsArgs),
     /// Lift a model above a pad and hold it on a tree of supports.
     Supports(resin::SupportsArgs),
+    /// Write a CHITUBOX project with supports, and a profile with the settings.
+    Project(resin::ProjectArgs),
 }
 
 #[derive(Subcommand)]
@@ -176,6 +195,12 @@ fn main() {
             PrintersKind::List(a) => printers::list(&cwd, &a),
             PrintersKind::Show(a) => printers::show(&cwd, &a),
         },
+        Command::Library { kind } => match kind {
+            LibraryKind::Providers(a) => library::providers(&cwd, &a),
+            LibraryKind::Search(a) => library::search(&cwd, &a),
+            LibraryKind::Files(a) => library::files(&cwd, &a),
+            LibraryKind::Fetch(a) => library::fetch(&cwd, &a),
+        },
         Command::Mesh { kind } => match kind {
             MeshKind::Info(a) => mesh::info(&cwd, &Files::DISK, &a),
             MeshKind::Size(a) => mesh::size(&cwd, &Files::DISK, &a),
@@ -195,6 +220,7 @@ fn main() {
                 ResinKind::Settings(a) => resin::settings_list(&cwd, &a),
                 ResinKind::Islands(a) => resin::islands(&cwd, &Files::DISK, &a),
                 ResinKind::Supports(a) => resin::supports(&cwd, &Files::DISK, &a),
+                ResinKind::Project(a) => resin::project(&cwd, &Files::DISK, &a),
             }
         }
         Command::Fdm { kind } => match kind {
