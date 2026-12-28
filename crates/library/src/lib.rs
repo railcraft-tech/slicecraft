@@ -209,9 +209,19 @@ fn text(value: &serde_json::Value, pointer: &str) -> Option<String> {
     value
         .pointer(pointer)
         .and_then(serde_json::Value::as_str)
-        // No control characters from a reply reach a terminal.
-        .map(|s| s.replace(|c: char| c.is_control(), " ").trim().to_string())
+        .map(clean)
         .filter(|s| !s.is_empty())
+}
+
+/// The strings of the array at a JSON pointer.
+fn texts<'a>(value: &'a serde_json::Value, pointer: &str) -> impl Iterator<Item = String> + 'a {
+    items(value, pointer).filter_map(|v| text(v, ""))
+}
+
+/// Text from a reply, fit for a terminal: every string of a reply that is
+/// shown goes through here, so no escape sequence of a server gets out.
+fn clean(text: &str) -> String {
+    text.replace(char::is_control, " ").trim().to_string()
 }
 
 /// The elements of the array at a JSON pointer; none when there is none.

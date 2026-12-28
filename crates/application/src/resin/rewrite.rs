@@ -10,6 +10,7 @@ use slicecraft_domain::resin::{
 };
 
 use crate::ports::ResinFiles;
+use crate::task::Task;
 
 pub struct RewriteRequest<'a> {
     pub input: &'a Path,
@@ -28,7 +29,7 @@ pub struct RewriteRequest<'a> {
 pub fn rewrite(
     request: &RewriteRequest<'_>,
     files: &dyn ResinFiles,
-    progress: super::pipeline::Progress<'_>,
+    task: &Task,
 ) -> Result<SliceSummary> {
     if request.input == request.output {
         bail!("write to a new file; the input is read while the output is written");
@@ -88,8 +89,10 @@ pub fn rewrite(
     super::pipeline::run(
         layers.len() as u32,
         request.threads,
+        (task, "rewriting layer"),
+        || (),
         |i| reader.read_layer(i),
-        |i, raw| {
+        |(), i, raw| {
             let raw = raw.with_context(|| format!("layer {i}"))?;
             let mut failure = None;
             let mut lit = 0.0;
@@ -120,7 +123,6 @@ pub fn rewrite(
             }
             writer.layer(&job, &layers[i as usize], &data)
         },
-        progress,
     )?;
     summary.print_seconds = job.plan.duration(&job.settings, request.tilt_vat);
     summary.finish_material(&job.settings);

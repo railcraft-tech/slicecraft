@@ -11,12 +11,14 @@
 
 use std::collections::HashMap;
 
+use anyhow::Result;
 use serde::Serialize;
 use slicecraft_domain::geometry::Vec3;
 use slicecraft_domain::mesh::Mesh;
 use slicecraft_domain::resin::islands::{at_edge, gaps, links, regions, Region, Run};
+use slicecraft_domain::sets::DisjointSets;
 
-use super::layers::Frame;
+use super::layers::{Frame, Sampling};
 
 /// Cavities smaller than this, mm³, are listed apart by default: the
 /// rounding of tight creases (a few pixels), which prints solid.
@@ -79,14 +81,6 @@ struct Facts {
     links: Vec<(u32, u32)>,
 }
 
-fn find(parent: &mut [u32], mut x: u32) -> u32 {
-    while parent[x as usize] != x {
-        parent[x as usize] = parent[parent[x as usize] as usize];
-        x = parent[x as usize];
-    }
-    x
-}
-
 /// Sums of a space while its regions are gathered.
 #[derive(Default)]
 struct Space {
@@ -96,15 +90,10 @@ struct Space {
     max: [f64; 3],
 }
 
-/// Cavities of `mesh` sliced every `layer_height` mm at `pixel_mm` pixels
-/// on `threads` threads; those under `min_volume` mm³ are only counted.
-pub fn cavities(
-    mesh: &Mesh,
-    layer_height: f64,
-    pixel_mm: f64,
-    threads: usize,
-    min_volume: f64,
-) -> CavityReport {
+/// Cavities of `meshes`, taken together as one model, sliced as `how` says;
+/// those under `min_volume` mm³ are only counted.
+pub fn cavities(meshes: &[&Mesh], how: &Sampling<'_>, min_volume: f64) -> Result<CavityReport> {
+    let (layer_height, pixel_mm) = (how.layer_height, how.pixel_mm);
     let mut report = CavityReport {
         layer_height,
         pixel_mm,
@@ -116,13 +105,15 @@ pub fn cavities(
         small_volume: 0.0,
         cavities: Vec::new(),
     };
-    let Some(frame) = Frame::new(mesh, layer_height, pixel_mm, None) else {
-        return report;
+    let Some(frame) = Frame::new(meshes, how)? else {
+        return Ok(report);
     };
     report.layers = frame.layers;
     let (w, h) = (frame.plate.width_px, frame.plate.height_px);
     let facts: Vec<Facts> = frame.scan(
-        threads,
+        how.threads,
+        how.task,
+        "looking for cavities, layer",
         |lit| {
             let runs = gaps(&lit, w, h);
             let (labels, regions) = regions(&runs);
@@ -137,7 +128,7 @@ pub fn cavities(
             links: links(&below.runs, &below.labels, &here.runs, &here.labels),
             regions: here.regions.clone(),
         },
-    );
+    )?;
     // Join dark regions up the layers; a space is outside when any of its
     // regions is at the edge, in the first layer, or in the last.
     let mut offset = Vec::with_capacity(facts.len() + 1);
@@ -146,16 +137,10 @@ pub fn cavities(
         offset.push(offset.last().unwrap() + f.regions.len() as u32);
     }
     let total = *offset.last().unwrap() as usize;
-    let mut parent: Vec<u32> = (0..total as u32).collect();
+    let mut sets = DisjointSets::new(total);
     for (i, f) in facts.iter().enumerate().skip(1) {
         for &(r, b) in &f.links {
-            let (x, y) = (
-                find(&mut parent, offset[i] + r),
-                find(&mut parent, offset[i - 1] + b),
-            );
-            if x != y {
-                parent[x as usize] = y;
-            }
+            sets.join(offset[i] + r, offset[i - 1] + b);
         }
     }
     let last = facts.len().saturating_sub(1);
@@ -163,7 +148,7 @@ pub fn cavities(
     for (i, f) in facts.iter().enumerate() {
         for (r, edge) in f.edge.iter().enumerate() {
             if *edge || i == 0 || i == last {
-                let root = find(&mut parent, offset[i] + r as u32);
+                let root = sets.find(offset[i] + r as u32);
                 outside[root as usize] = true;
             }
         }
@@ -175,7 +160,7 @@ pub fn cavities(
             frame.z0 + f64::from(i as u32 + 1) * layer_height,
         );
         for (r, g) in f.regions.iter().enumerate() {
-            let root = find(&mut parent, offset[i] + r as u32);
+            let root = sets.find(offset[i] + r as u32);
             if outside[root as usize] {
                 continue;
             }
@@ -224,7 +209,7 @@ pub fn cavities(
     report.small_volume = round(report.small_volume, 1e4);
     found.truncate(LISTED);
     report.cavities = found;
-    report
+    Ok(report)
 }
 
 /// One line on what was found, for reports.
@@ -262,6 +247,18 @@ pub fn summary(r: &CavityReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task::Task;
+
+    fn found(mesh: &Mesh, size: f64, min_volume: f64) -> CavityReport {
+        let how = Sampling {
+            layer_height: size,
+            pixel_mm: size,
+            base: None,
+            threads: 4,
+            task: &Task::FREE,
+        };
+        cavities(&[mesh], &how, min_volume).unwrap()
+    }
 
     /// A box with a hollow: an outer box and an inner one facing inward.
     fn hollow_box() -> Mesh {
@@ -274,7 +271,7 @@ mod tests {
 
     #[test]
     fn a_hollow_box_has_one_cavity_and_a_solid_one_none() {
-        let r = cavities(&hollow_box(), 0.1, 0.1, 4, MIN_VOLUME);
+        let r = found(&hollow_box(), 0.1, MIN_VOLUME);
         assert_eq!(r.count, 1, "{r:?}");
         let c = &r.cavities[0];
         assert!((c.volume - 64.0).abs() < 3.0, "{c:?}");
@@ -283,13 +280,7 @@ mod tests {
             assert!((c.size[k] - 4.0).abs() < 0.25, "{c:?}");
         }
         assert!(summary(&r).contains("1 cavity"));
-        let solid = cavities(
-            &Mesh::cuboid([0.0; 3], [10.0, 10.0, 10.0]),
-            0.1,
-            0.1,
-            4,
-            MIN_VOLUME,
-        );
+        let solid = found(&Mesh::cuboid([0.0; 3], [10.0, 10.0, 10.0]), 0.1, MIN_VOLUME);
         assert_eq!((solid.count, solid.small), (0, 0), "{solid:?}");
         assert!(summary(&solid).starts_with("no cavity"));
     }
@@ -305,14 +296,14 @@ mod tests {
         ] {
             cup.append(&Mesh::cuboid(min, max));
         }
-        let r = cavities(&cup, 0.1, 0.1, 4, MIN_VOLUME);
+        let r = found(&cup, 0.1, MIN_VOLUME);
         assert_eq!(r.count, 0, "a cup is open at the top: {r:?}");
         // Upside down, a cup is open at the bottom: still no cavity.
         let mut flipped = cup.clone();
         flipped.transform(&slicecraft_domain::geometry::Transform::scale([
             1.0, 1.0, -1.0,
         ]));
-        let r = cavities(&flipped, 0.1, 0.1, 4, MIN_VOLUME);
+        let r = found(&flipped, 0.1, MIN_VOLUME);
         assert_eq!(r.count, 0, "{r:?}");
     }
 
@@ -322,10 +313,10 @@ mod tests {
         let mut speck = Mesh::cuboid([2.0, 2.0, 2.0], [2.2, 2.2, 2.2]);
         speck.flip();
         m.append(&speck);
-        let r = cavities(&m, 0.05, 0.05, 2, MIN_VOLUME);
+        let r = found(&m, 0.05, MIN_VOLUME);
         assert_eq!((r.count, r.small), (0, 1), "{r:?}");
         assert!(r.small_volume > 0.0 && r.small_volume < MIN_VOLUME);
-        let all = cavities(&m, 0.05, 0.05, 2, 0.0);
+        let all = found(&m, 0.05, 0.0);
         assert_eq!(all.count, 1, "{all:?}");
     }
 }

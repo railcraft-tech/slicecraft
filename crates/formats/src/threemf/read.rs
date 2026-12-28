@@ -19,6 +19,19 @@ use super::{ObjectIds, Package, MODEL_PATH};
 /// Bytes of model text per chunk the workers parse.
 const CHUNK_BYTES: usize = 2 << 20;
 
+/// The most one attachment (settings, pictures, sliced G-code) may inflate
+/// to. A zip can declare any size and hold a thousand times its own, and a
+/// failed allocation ends the process.
+const MAX_ATTACHMENT: u64 = 1 << 30;
+
+/// The most all of a file's attachments may inflate to together.
+const MAX_ATTACHMENTS: u64 = 2 << 30;
+
+/// The most parts a file's build items may come to together: a few nested
+/// levels of ten components multiply past any memory, and so do many items
+/// of one such object.
+const MAX_PARTS: usize = 10_000;
+
 /// One `<object>` of a model file.
 #[derive(Debug, Default)]
 struct ObjectDef {
@@ -124,6 +137,7 @@ fn read_inner<R: Read + Seek>(input: R, chunk: usize, light: Option<&[&str]>) ->
             item.object,
             Transform::IDENTITY,
             &mut found,
+            MAX_PARTS - meshes.len(),
             0,
         )?;
         let object = scene.objects.len();
@@ -188,6 +202,7 @@ fn read_inner<R: Read + Seek>(input: R, chunk: usize, light: Option<&[&str]>) ->
         }
     }
     let mut attachments = Vec::new();
+    let mut left = MAX_ATTACHMENTS;
     let entries: Vec<String> = zip.file_names().map(str::to_string).collect();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
@@ -202,8 +217,11 @@ fn read_inner<R: Read + Seek>(input: R, chunk: usize, light: Option<&[&str]>) ->
             // A model file no build item reached; keep it only if it is not ours.
             continue;
         }
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut bytes)?;
+        let bytes = read_attachment(&mut entry, MAX_ATTACHMENT.min(left)).with_context(|| {
+            let before = (MAX_ATTACHMENTS - left) >> 20;
+            format!("in {name}, after {before} MB of other attachments")
+        })?;
+        left -= bytes.len() as u64;
         attachments.push((name, bytes));
     }
     Ok(Light {
@@ -219,6 +237,17 @@ fn read_inner<R: Read + Seek>(input: R, chunk: usize, light: Option<&[&str]>) ->
     })
 }
 
+/// An entry's bytes, up to `limit`. The size the zip declares is a hint
+/// only.
+fn read_attachment<R: Read>(entry: &mut zip::read::ZipFile<'_, R>, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(entry.size().min(16 << 20) as usize);
+    entry.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        bail!("the entry unpacks to more than {} MB", limit >> 20);
+    }
+    Ok(bytes)
+}
+
 fn is_structural(name: &str) -> bool {
     name == "[Content_Types].xml" || name.ends_with(".rels")
 }
@@ -232,7 +261,7 @@ fn root_model<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<String> {
     let Ok(entry) = zip.by_name("_rels/.rels") else {
         return Ok(MODEL_PATH.into());
     };
-    let mut reader = Reader::from_reader(BufReader::new(entry));
+    let mut reader = Reader::from_reader(BufReader::new(entry.take(16 << 20)));
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf)? {
@@ -253,7 +282,7 @@ fn root_model<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<String> {
 
 /// Walk an object and its components down to meshes, composing transforms.
 /// Each part found comes with its object id and model file; its mesh is
-/// left empty.
+/// left empty. No more than `left` parts may be found.
 #[allow(clippy::too_many_arguments)]
 fn collect<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
@@ -264,6 +293,7 @@ fn collect<R: Read + Seek>(
     id: u32,
     outer: Transform,
     found: &mut Vec<(Part, u32, String)>,
+    left: usize,
     depth: usize,
 ) -> Result<()> {
     if depth > 16 {
@@ -286,6 +316,9 @@ fn collect<R: Read + Seek>(
             transform: outer,
             ..Part::default()
         };
+        if found.len() >= left {
+            bail!("the file makes more than {MAX_PARTS} parts, at object {id} in {path}");
+        }
         found.push((part, id, path.to_string()));
         return Ok(());
     }
@@ -308,6 +341,7 @@ fn collect<R: Read + Seek>(
             object,
             transform.then(&outer),
             found,
+            left,
             depth + 1,
         )?;
     }
@@ -351,11 +385,11 @@ fn parse_model_stream(
     let threads = if size_hint < 4 * chunk as u64 {
         1
     } else {
-        crate::parallel::threads()
+        slicecraft_application::parallel::threads()
     };
     let mut splitter = Splitter::new(input, chunk);
     let mut runs: Vec<MeshData> = Vec::new();
-    crate::parallel::ordered(
+    slicecraft_application::parallel::ordered(
         threads,
         || splitter.next_chunk(),
         |(run, bytes): (usize, Vec<u8>)| Ok((run, parse_chunk(&bytes, light)?)),
@@ -430,16 +464,15 @@ fn parse_skeleton(skeleton: &[u8], mut runs: IntoIter<MeshData>) -> Result<Model
                         &mut triangles,
                         &mut paint,
                         &mut other_paint,
-                    );
+                    )?;
                 }
                 b"vertex" => {
                     let x: f32 = number(e, b"x")?.context("vertex without x")?;
                     let y: f32 = number(e, b"y")?.context("vertex without y")?;
                     let z: f32 = number(e, b"z")?.context("vertex without z")?;
-                    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                        bail!("a vertex coordinate is not a number");
-                    }
-                    vertices.push([x * scale, y * scale, z * scale]);
+                    let v = [x * scale, y * scale, z * scale];
+                    finite(&v)?;
+                    vertices.push(v);
                 }
                 b"triangle" => {
                     let v1 = number(e, b"v1")?.context("triangle without v1")?;
@@ -551,11 +584,13 @@ fn add_run(
     triangles: &mut Vec<[u32; 3]>,
     paint: &mut Painted,
     other_paint: &mut Vec<(String, Painted)>,
-) {
+) -> Result<()> {
     let mut run = run;
     if scale != 1.0 {
         for v in &mut run.vertices {
             *v = [v[0] * scale, v[1] * scale, v[2] * scale];
+            // Finite as written, but maybe not in millimetres.
+            finite(v)?;
         }
     }
     let offset = triangles.len() as u32;
@@ -578,6 +613,14 @@ fn add_run(
             None => other_paint.push((name.to_string(), list.collect())),
         }
     }
+    Ok(())
+}
+
+fn finite(v: &[f32; 3]) -> Result<()> {
+    if v.iter().all(|c| c.is_finite()) {
+        return Ok(());
+    }
+    bail!("a vertex coordinate is not a number");
 }
 
 /// The project name of another per-triangle painting attribute, for the

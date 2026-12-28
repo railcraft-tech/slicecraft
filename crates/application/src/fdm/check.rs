@@ -2,10 +2,10 @@
 
 use slicecraft_domain::geometry::Bounds;
 use slicecraft_domain::printer::FdmMachine;
-use slicecraft_domain::scene::Outline;
+use slicecraft_domain::scene::{Object, Outline, PartKind, Scene};
 
-use super::settings::Config;
-use super::Keepout;
+use super::settings::{self, Config};
+use super::{overlaps, Keepout};
 
 /// A place on the bed objects must not take, and what it is.
 pub type NamedKeepout = (Keepout, String);
@@ -49,11 +49,6 @@ fn tower_size(config: &Config, slots_used: usize) -> (f64, f64) {
     const MEASURED: f64 = 1.55;
     let depth = (MEASURED * volume * changes / (layer * width)).max(width * 0.5);
     (width + 2.0 * brim, depth + 2.0 * brim)
-}
-
-/// Slots an object prints with: its parts' slots and its paint.
-pub fn object_slots(o: &slicecraft_domain::scene::Object) -> Vec<u32> {
-    o.printed_slots()
 }
 
 /// Slots any part of the plate prints with, paint included.
@@ -159,10 +154,6 @@ pub fn keepouts(
     out
 }
 
-fn overlaps(a: &Keepout, b: &Keepout) -> bool {
-    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
-}
-
 fn rect(b: &Bounds) -> Keepout {
     [b.min[0], b.min[1], b.max[0], b.max[1]]
 }
@@ -204,6 +195,50 @@ pub fn blocking(outline: &Outline, bed: [f64; 3]) -> Vec<String> {
     }
     if printed == 0 {
         out.push("nothing on the plate prints: every object is empty, unprintable, or only modifiers and blockers".into());
+    }
+    out
+}
+
+/// Objects with overhangs while supports are off for them, and support paint
+/// the slicer will ignore: a warning each.
+pub fn support_warnings(scene: &Scene, config: Option<&Config>) -> Vec<String> {
+    /// Overhangs with less area than this, mm², print without supports.
+    const SMALL: f64 = 5.0;
+    let is_on = |v: &str| v == "1" || v == "true";
+    let get = |k: &str| config.and_then(|c| c.get(k)).map(settings::text);
+    let on = get("enable_support").is_some_and(|v| is_on(&v));
+    let angle: f64 = get("support_threshold_angle")
+        .and_then(|v| v.parse().ok())
+        .filter(|a: &f64| *a > 0.0)
+        .unwrap_or(30.0);
+    let painted = |o: &Object| {
+        o.parts.iter().any(|p| {
+            p.kind == PartKind::SupportEnforcer
+                || p.other_paint.iter().any(|(n, _)| n == "paint_supports")
+        })
+    };
+    let mut out = Vec::new();
+    for h in crate::mesh::overhangs(scene, angle) {
+        let o = &scene.objects[h.object];
+        let own = o
+            .settings
+            .iter()
+            .find(|(k, _)| k == "enable_support")
+            .map(|(_, v)| is_on(v));
+        if own.unwrap_or(on) {
+            continue;
+        }
+        if painted(o) {
+            out.push(format!(
+                "[{}] {}: has support paint or enforcer parts, but supports are off: the slicer ignores them; turn supports on (fdm_settings supports normal-manual or tree-manual for only those)",
+                h.object, o.name
+            ));
+        } else if h.points > 0 || h.area > SMALL {
+            out.push(format!(
+                "[{}] {}: {:.0} mm² of overhangs flatter than {angle}° and {} point(s) starting in mid-air, and supports are off: fdm_settings supports, or fdm_paint supports enforce",
+                h.object, o.name, h.area, h.points
+            ));
+        }
     }
     out
 }

@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 
 use crate::commands::files::Files;
 use crate::commands::output::{Frontend, Outcome};
-use crate::commands::{fdm, library, mesh, printers, resin, script as script_cmd, skills};
+use crate::commands::{fdm, gcode, library, mesh, printers, resin, script as script_cmd, skills};
 
 mod commands;
 mod script;
@@ -114,7 +114,7 @@ enum ResinKind {
     Layer(resin::LayerArgs),
     /// The preview picture of a slice file.
     Preview(resin::PreviewArgs),
-    /// Copy a slice file with new settings or in another format.
+    /// Copy a slice file with new settings.
     Edit(resin::EditArgs),
     /// The settings a slice starts from.
     Settings(resin::SettingsArgs),
@@ -136,6 +136,10 @@ enum FdmKind {
     Edit(fdm::EditArgs),
     /// Slice a project headless with ElegooSlicer or OrcaSlicer.
     Slice(fdm::SliceArgs),
+    /// A picture and the facts of one layer of sliced G-code.
+    Layer(gcode::LayerArgs),
+    /// Find what sliced G-code prints in the air, in every layer.
+    Islands(gcode::IslandsArgs),
     /// Printer, filaments, objects, and paint of a project.
     Info(fdm::InfoArgs),
     /// Put objects or parts on filament slots.
@@ -186,6 +190,7 @@ fn main() {
             std::process::exit(2);
         }
     }
+    let files = Files::DISK.for_task(commands::progress::terminal());
     let outcome = match cli.command {
         Command::Mcp => match commands::mcp::serve() {
             Ok(()) => return,
@@ -199,43 +204,42 @@ fn main() {
             LibraryKind::Providers(a) => library::providers(&cwd, &a),
             LibraryKind::Search(a) => library::search(&cwd, &a),
             LibraryKind::Files(a) => library::files(&cwd, &a),
-            LibraryKind::Fetch(a) => library::fetch(&cwd, &a),
+            LibraryKind::Fetch(a) => library::fetch(&cwd, files.task(), &a),
         },
         Command::Mesh { kind } => match kind {
-            MeshKind::Info(a) => mesh::info(&cwd, &Files::DISK, &a),
-            MeshKind::Size(a) => mesh::size(&cwd, &Files::DISK, &a),
-            MeshKind::Scale(a) => mesh::scale(&cwd, &Files::DISK, &a),
-            MeshKind::Transform(a) => mesh::transform(&cwd, &Files::DISK, &a),
-            MeshKind::Convert(a) => mesh::convert(&cwd, &Files::DISK, &a),
-            MeshKind::Render(a) => mesh::render(&cwd, &Files::DISK, &a),
+            MeshKind::Info(a) => mesh::info(&cwd, &files, &a),
+            MeshKind::Size(a) => mesh::size(&cwd, &files, &a),
+            MeshKind::Scale(a) => mesh::scale(&cwd, &files, &a),
+            MeshKind::Transform(a) => mesh::transform(&cwd, &files, &a),
+            MeshKind::Convert(a) => mesh::convert(&cwd, &files, &a),
+            MeshKind::Render(a) => mesh::render(&cwd, &files, &a),
         },
-        Command::Resin { kind } => {
-            resin::enable_progress();
-            match kind {
-                ResinKind::Slice(a) => resin::slice(&cwd, &Files::DISK, &a),
-                ResinKind::Info(a) => resin::info(&cwd, &a),
-                ResinKind::Layer(a) => resin::layer(&cwd, &a),
-                ResinKind::Preview(a) => resin::preview(&cwd, &a),
-                ResinKind::Edit(a) => resin::edit(&cwd, &a),
-                ResinKind::Settings(a) => resin::settings_list(&cwd, &a),
-                ResinKind::Islands(a) => resin::islands(&cwd, &Files::DISK, &a),
-                ResinKind::Supports(a) => resin::supports(&cwd, &Files::DISK, &a),
-                ResinKind::Project(a) => resin::project(&cwd, &Files::DISK, &a),
-            }
-        }
+        Command::Resin { kind } => match kind {
+            ResinKind::Slice(a) => resin::slice(&cwd, &files, &a),
+            ResinKind::Info(a) => resin::info(&cwd, &a),
+            ResinKind::Layer(a) => resin::layer(&cwd, &a),
+            ResinKind::Preview(a) => resin::preview(&cwd, &a),
+            ResinKind::Edit(a) => resin::edit(&cwd, &files, &a),
+            ResinKind::Settings(a) => resin::settings_list(&cwd, &a),
+            ResinKind::Islands(a) => resin::islands(&cwd, &files, &a),
+            ResinKind::Supports(a) => resin::supports(&cwd, &files, &a),
+            ResinKind::Project(a) => resin::project(&cwd, &files, &a),
+        },
         Command::Fdm { kind } => match kind {
-            FdmKind::Project(a) => fdm::project(&cwd, &Files::DISK, &a),
-            FdmKind::Settings(a) => fdm::settings_cmd(&cwd, &Files::DISK, &a),
-            FdmKind::Edit(a) => fdm::edit(&cwd, &Files::DISK, &a),
-            FdmKind::Slice(a) => fdm::slice(&cwd, &Files::DISK, &a),
-            FdmKind::Info(a) => fdm::info(&cwd, &Files::DISK, &a),
-            FdmKind::Assign(a) => fdm::assign(&cwd, &Files::DISK, &a),
-            FdmKind::Paint(a) => fdm::paint(&cwd, &Files::DISK, &a),
-            FdmKind::Thumbnail(a) => fdm::thumbnail(&cwd, &Files::DISK, &a),
-            FdmKind::Save(a) => fdm::save(&cwd, &Files::DISK, &a),
+            FdmKind::Project(a) => fdm::project(&cwd, &files, &a),
+            FdmKind::Settings(a) => fdm::settings_cmd(&cwd, &files, &a),
+            FdmKind::Edit(a) => fdm::edit(&cwd, &files, &a),
+            FdmKind::Slice(a) => fdm::slice(&cwd, &files, &a),
+            FdmKind::Layer(a) => gcode::layer(&cwd, &files, &a),
+            FdmKind::Islands(a) => gcode::islands(&cwd, &files, &a),
+            FdmKind::Info(a) => fdm::info(&cwd, &files, &a),
+            FdmKind::Assign(a) => fdm::assign(&cwd, &files, &a),
+            FdmKind::Paint(a) => fdm::paint(&cwd, &files, &a),
+            FdmKind::Thumbnail(a) => fdm::thumbnail(&cwd, &files, &a),
+            FdmKind::Save(a) => fdm::save(&cwd, &files, &a),
         },
         Command::Script { kind } => match kind {
-            ScriptKind::Run(a) => script_cmd::run(&cwd, &a, Frontend::Cli, None),
+            ScriptKind::Run(a) => script_cmd::run(&cwd, &a, Frontend::Cli, files.task()),
             ScriptKind::List(a) => script_cmd::list(&cwd, &a),
             ScriptKind::Api(a) => script_cmd::api(&cwd, &a),
             ScriptKind::Reference(a) => script_cmd::reference(&cwd, &a),

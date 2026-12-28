@@ -16,7 +16,8 @@ resin:
     wait_before_cure: 1.5
 fdm:
   printer: centauri-carbon-2
-  filaments:
+  bed_type: Textured PEI Plate # the plate new projects use; else the printer preset's default
+  filaments:                   # slots 1, 2, 3, ... each once, in any order
     - { slot: 1, material: PLA, color: "#FFFFFF" }
     - { slot: 2, material: PLA, color: black }
     - { slot: 3, material: PETG, color: "#E02020", preset: "Elegoo PETG @ECC2" }

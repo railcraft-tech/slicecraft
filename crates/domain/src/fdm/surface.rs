@@ -1,103 +1,11 @@
-//! Triangle neighbourhoods on a mesh: shells, edge neighbours, and the
-//! walks over them that fill, clean up, grow, and shrink paint.
+//! Walks over a mesh's triangle neighbourhoods (`mesh::topology`) that fill,
+//! clean up, grow, and shrink paint.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 
 use crate::geometry::{dot, length, sub, Vec3};
-
-/// No neighbour across an edge.
-pub const NONE: u32 = u32::MAX;
-
-/// Shells joined through shared vertices, as `mesh_info` counts them: a
-/// shell number per triangle, numbered in order of each shell's first
-/// triangle, and the count.
-pub fn shells(triangles: &[[u32; 3]], vertices: usize) -> (Vec<u32>, usize) {
-    let mut parent: Vec<u32> = (0..vertices as u32).collect();
-    fn find(parent: &mut [u32], mut x: u32) -> u32 {
-        while parent[x as usize] != x {
-            parent[x as usize] = parent[parent[x as usize] as usize];
-            x = parent[x as usize];
-        }
-        x
-    }
-    for tri in triangles {
-        let a = find(&mut parent, tri[0]);
-        for &v in &tri[1..] {
-            let b = find(&mut parent, v);
-            if a != b {
-                parent[b as usize] = a;
-            }
-        }
-    }
-    let mut number = vec![NONE; vertices];
-    let mut count = 0usize;
-    let ids = triangles
-        .iter()
-        .map(|tri| {
-            let root = find(&mut parent, tri[0]) as usize;
-            if number[root] == NONE {
-                number[root] = count as u32;
-                count += 1;
-            }
-            number[root]
-        })
-        .collect();
-    (ids, count)
-}
-
-/// For each triangle, the triangle across each of its edges (`tri[k]` to
-/// `tri[k + 1]`), or [`NONE`] at an open edge. Where more than two
-/// triangles share an edge, the first other one is taken.
-pub fn edge_neighbours(triangles: &[[u32; 3]], vertices: usize) -> Vec<[u32; 3]> {
-    // Triangles around each vertex, as offsets into one list.
-    let mut start = vec![0u32; vertices + 1];
-    for tri in triangles {
-        for &v in tri {
-            start[v as usize + 1] += 1;
-        }
-    }
-    for i in 0..vertices {
-        start[i + 1] += start[i];
-    }
-    let mut fill = start.clone();
-    let mut around = vec![0u32; triangles.len() * 3];
-    for (t, tri) in triangles.iter().enumerate() {
-        for &v in tri {
-            around[fill[v as usize] as usize] = t as u32;
-            fill[v as usize] += 1;
-        }
-    }
-    triangles
-        .iter()
-        .enumerate()
-        .map(|(t, tri)| {
-            let mut out = [NONE; 3];
-            for k in 0..3 {
-                let (a, b) = (tri[k], tri[(k + 1) % 3]);
-                let star = &around[start[a as usize] as usize..start[a as usize + 1] as usize];
-                if let Some(&s) = star
-                    .iter()
-                    .find(|&&s| s as usize != t && triangles[s as usize].contains(&b))
-                {
-                    out[k] = s;
-                }
-            }
-            out
-        })
-        .collect()
-}
-
-/// Unit normal of a triangle, or zero for a degenerate one.
-pub fn normal(p: &[Vec3; 3]) -> Vec3 {
-    let n = crate::geometry::cross(sub(p[1], p[0]), sub(p[2], p[0]));
-    let l = length(n);
-    if l > 0.0 {
-        [n[0] / l, n[1] / l, n[2] / l]
-    } else {
-        [0.0; 3]
-    }
-}
+use crate::mesh::topology::NONE;
 
 /// The triangles reached from `seed` across edges whose two triangles'
 /// normals differ by less than `max_angle` degrees, through triangles
@@ -247,86 +155,10 @@ pub fn spread(
     out
 }
 
-/// Points lower than everything around them, at least `above` over
-/// `bottom`: vertices, or flat patches of vertices at one height (the
-/// patch's vertex nearest its centre), with no lower neighbour. Each
-/// starts in mid-air unless solid lies under it.
-#[allow(clippy::needless_range_loop)]
-pub fn minima(vertices: &[[f32; 3]], triangles: &[[u32; 3]], bottom: f64, above: f64) -> Vec<Vec3> {
-    let n = vertices.len();
-    let z = |v: u32| f64::from(vertices[v as usize][2]);
-    let mut lower = vec![false; n];
-    let mut used = vec![false; n];
-    let mut parent: Vec<u32> = (0..n as u32).collect();
-    fn find(parent: &mut [u32], mut x: u32) -> u32 {
-        while parent[x as usize] != x {
-            parent[x as usize] = parent[parent[x as usize] as usize];
-            x = parent[x as usize];
-        }
-        x
-    }
-    for tri in triangles {
-        for a in 0..3 {
-            used[tri[a] as usize] = true;
-            for b in 0..3 {
-                if a == b {
-                    continue;
-                }
-                let dz = z(tri[b]) - z(tri[a]);
-                if dz < -1e-6 {
-                    lower[tri[a] as usize] = true;
-                } else if dz.abs() <= 1e-6 {
-                    let (x, y) = (find(&mut parent, tri[a]), find(&mut parent, tri[b]));
-                    parent[x as usize] = y;
-                }
-            }
-        }
-    }
-    let mut patch_lower = vec![false; n];
-    for v in 0..n {
-        if used[v] && lower[v] {
-            let r = find(&mut parent, v as u32) as usize;
-            patch_lower[r] = true;
-        }
-    }
-    let widen = |v: usize| vertices[v].map(f64::from);
-    let mut patches: std::collections::BTreeMap<usize, (Vec3, usize, Vec<usize>)> =
-        Default::default();
-    for v in 0..n {
-        if !used[v] || z(v as u32) - bottom < above {
-            continue;
-        }
-        let r = find(&mut parent, v as u32) as usize;
-        if patch_lower[r] {
-            continue;
-        }
-        let e = patches.entry(r).or_insert(([0.0; 3], 0, Vec::new()));
-        for (s, c) in e.0.iter_mut().zip(widen(v)) {
-            *s += c;
-        }
-        e.1 += 1;
-        e.2.push(v);
-    }
-    // A vertex of the patch, not its mean: the mean of a ring's patch is in
-    // its hole.
-    patches
-        .into_values()
-        .map(|(sum, count, members)| {
-            let mean = sum.map(|c| c / count as f64);
-            let best = members
-                .into_iter()
-                .min_by(|&a, &b| {
-                    length(sub(widen(a), mean)).total_cmp(&length(sub(widen(b), mean)))
-                })
-                .expect("a patch has a vertex");
-            widen(best)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::topology::{edge_neighbours, normal};
     use crate::mesh::Mesh;
 
     fn grid(n: usize) -> Mesh {
@@ -345,16 +177,6 @@ mod tests {
             }
         }
         m
-    }
-
-    #[test]
-    fn shells_are_numbered_by_their_first_triangle() {
-        let mut m = Mesh::cuboid([5.0; 3], [6.0; 3]);
-        m.append(&Mesh::cuboid([0.0; 3], [1.0; 3]));
-        let (ids, count) = shells(&m.triangles, m.vertices.len());
-        assert_eq!(count, 2);
-        assert_eq!(ids[0], 0);
-        assert_eq!(ids[12], 1);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use rhai::{Dynamic, Map};
 use serde_json::Value;
 
-use crate::commands::output::{write_file, written, Artifact, Product, Target, Written};
+use crate::commands::output::{write_file, written, Artifact, Outcome, Product, Target, Written};
 
 use super::Session;
 
@@ -26,6 +26,11 @@ pub fn into_script(session: &Session, product: Product) -> Result<Dynamic, Strin
                 }
             }
             Ok(Dynamic::from(*artifact))
+        }
+        Product::Pictured { data, picture } => {
+            let mut map = into_script(session, *data)?.cast::<Map>();
+            map.insert("picture".into(), into_script(session, *picture)?);
+            Ok(map.into())
         }
         Product::Many(items) => items
             .into_iter()
@@ -70,10 +75,14 @@ fn materialize(session: &Session, value: Dynamic) -> Result<Dynamic, String> {
     Ok(value)
 }
 
+/// Whether an array, or a map a tool returned, has Artifacts in it.
 pub fn holds_files(value: &Dynamic) -> bool {
+    if let Some(array) = value.read_lock::<rhai::Array>() {
+        return array.iter().any(|v| v.is::<Artifact>() || holds_files(v));
+    }
     value
-        .read_lock::<rhai::Array>()
-        .is_some_and(|array| array.iter().any(|item| item.is::<Artifact>()))
+        .read_lock::<Map>()
+        .is_some_and(|map| map.values().any(|v| v.is::<Artifact>()))
 }
 
 /// What `emit` turns a script value into.
@@ -94,8 +103,7 @@ pub fn emitted(value: Dynamic) -> Result<Product, String> {
         }
         return Ok(Product::Text(text));
     }
-    let value = to_json(&value)?;
-    let mut text = serde_json::to_string_pretty(&value).map_err(|err| err.to_string())?;
-    text.push('\n');
-    Ok(Product::Data { value, text })
+    Outcome::serialized(&to_json(&value)?)
+        .map(|o| o.product)
+        .map_err(|err| err.to_string())
 }

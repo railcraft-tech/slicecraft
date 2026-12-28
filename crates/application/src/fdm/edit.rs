@@ -2,7 +2,8 @@
 //! removal, and new parts.
 
 use anyhow::{anyhow, bail, Result};
-use slicecraft_domain::scene::{Part, PartKind, Scene};
+use serde::Deserialize;
+use slicecraft_domain::scene::{Object, Part, PartKind, Scene};
 
 use super::{find_object, Names};
 
@@ -249,7 +250,8 @@ pub fn refuse_plate_key(key: &str, scope: Option<&KeyScope>) -> Result<()> {
 }
 
 /// Which coordinates an added part's file is in.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Frame {
     /// The frame of the object's own source file: meshes exported together
     /// from one CAD model land where they belong, wherever the object was
@@ -258,16 +260,6 @@ pub enum Frame {
     Object,
     /// Plate coordinates, as `fdm_info` reports them.
     Plate,
-}
-
-impl Frame {
-    pub fn parse(text: &str) -> Result<Self> {
-        match text {
-            "object" => Ok(Self::Object),
-            "plate" => Ok(Self::Plate),
-            other => bail!("frame '{other}': use object or plate"),
-        }
-    }
 }
 
 /// How the object's source file maps into the object: its first printed
@@ -311,6 +303,38 @@ pub fn add_parts(scene: &mut Scene, object: usize, parts: Vec<Part>, frame: Fram
         o.parts.push(part);
     }
     Ok(())
+}
+
+/// `target` as an object of its own, all its parts printed ones, in plate
+/// coordinates or in the frame of its object's source file.
+pub fn alone(scene: &Scene, target: Target, frame: Frame) -> Result<Object> {
+    let o = &scene.objects[target.object];
+    let to = match frame {
+        Frame::Plate => o.transform,
+        Frame::Object => source_frame(o)
+            .inverse()
+            .ok_or_else(|| anyhow!("the object's source frame cannot be undone"))?,
+    };
+    let parts = match target.part {
+        Some(k) => std::slice::from_ref(&o.parts[k]),
+        None => &o.parts,
+    };
+    Ok(Object {
+        name: match target.part {
+            Some(k) => o.parts[k].name.clone(),
+            None => o.name.clone(),
+        },
+        parts: parts
+            .iter()
+            .map(|p| Part {
+                // Part to object, then object to plate or to its source file.
+                transform: p.transform.then(&to),
+                kind: PartKind::Normal,
+                ..p.clone()
+            })
+            .collect(),
+        ..Object::default()
+    })
 }
 
 #[cfg(test)]

@@ -303,6 +303,19 @@ impl Catalog {
         .and_then(Printer::resin)
     }
 
+    /// Seconds a printer whose files carry `machine_name` tilts its vat per
+    /// layer, `None` when it has a plain one. A Saturn 4 Ultra under a name
+    /// no printer here has still tilts (the rule UVtools uses too).
+    pub fn tilt_seconds(&self, machine_name: &str, preferred: Option<&str>) -> Option<f64> {
+        match self.by_machine_name(machine_name, preferred) {
+            Some(m) => m.tilt_vat.then_some(m.tilt_seconds),
+            None => machine_name
+                .to_ascii_lowercase()
+                .contains("saturn 4 ultra")
+                .then_some(TILT_CYCLE_SECONDS),
+        }
+    }
+
     /// The FDM printer a slicer project was made for, by its `printer_model`
     /// or its printer preset: `preferred` when it matches, else the first
     /// project printer, else a built-in one.

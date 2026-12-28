@@ -14,6 +14,7 @@ use slicecraft_domain::resin::{
 
 use super::{goo_rle, preview, Motion};
 use crate::bytes::{timestamp, In, Order, Out};
+use crate::mesh_file::Pending;
 
 pub const VERSION: &str = "V3.0";
 pub const MAGIC: [u8; 8] = [0x07, 0, 0, 0, b'D', b'L', b'P', 0];
@@ -23,32 +24,18 @@ const SMALL: (u32, u32) = (116, 116);
 const LARGE: (u32, u32) = (290, 290);
 const DELIMITER: [u8; 2] = [0x0D, 0x0A];
 
-/// Whether timing comes from wait times (GOO `DelayMode` 1) rather than a
-/// light-off delay: any wait, bottom or normal, set.
-fn uses_waits(s: &ResinSettings) -> bool {
-    [
-        s.wait_before_cure,
-        s.wait_after_cure,
-        s.wait_after_lift,
-        s.bottom_wait_before_cure,
-        s.bottom_wait_after_cure,
-        s.bottom_wait_after_lift,
-    ]
-    .iter()
-    .any(|w| *w > 0.0)
-}
-
 pub struct GooWriter {
     out: BufWriter<File>,
+    /// Taken by `finish`; a writer dropped before that leaves no file.
+    pending: Option<Pending>,
 }
 
 impl GooWriter {
     pub fn create(path: &Path) -> Result<Self> {
-        crate::mesh_file::create_parent(path)?;
-        let file =
-            File::create(path).with_context(|| format!("cannot write {}", path.display()))?;
+        let (pending, file) = Pending::create(path)?;
         Ok(Self {
             out: BufWriter::with_capacity(1 << 20, file),
+            pending: Some(pending),
         })
     }
 }
@@ -59,7 +46,8 @@ fn header(job: &SliceJob, summary: &SliceSummary) -> Vec<u8> {
     let [w, d] = p.size_mm();
     let n = Motion::normal(s);
     let b = Motion::bottom(s);
-    let waits = uses_waits(s);
+    // GOO `DelayMode` 1: timing from the waits, not the light-off delay.
+    let waits = s.uses_waits();
     let mut o = Out::with_capacity(Order::Big, HEADER_SIZE);
     o.bytes(VERSION.as_bytes())
         .bytes(&MAGIC)
@@ -155,7 +143,7 @@ impl SliceWriter for GooWriter {
             Motion::normal(s)
         };
         let pick = |bottom: f64, normal: f64| if layer.bottom { bottom } else { normal };
-        let waits = uses_waits(s);
+        let waits = s.uses_waits();
         let mut o = Out::with_capacity(Order::Big, LAYER_DEF_SIZE);
         o.u16(0)
             .f32(job.plate.height_mm)
@@ -197,7 +185,10 @@ impl SliceWriter for GooWriter {
         self.out.seek(SeekFrom::Start(0))?;
         self.out.write_all(&header(job, summary))?;
         self.out.flush()?;
-        Ok(())
+        match self.pending.take() {
+            Some(pending) => pending.commit(),
+            None => Ok(()),
+        }
     }
 }
 
@@ -210,8 +201,9 @@ pub struct GooReader {
 }
 
 pub fn open(path: &Path) -> Result<GooReader> {
-    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    let mut file = BufReader::with_capacity(1 << 16, file);
+    // Read without a buffer until the layers: the table is a 70-byte record
+    // before each layer's image, and a buffer would read 64 KiB for each.
+    let mut file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mut head = vec![0u8; HEADER_SIZE];
     file.read_exact(&mut head)
         .context("the file is shorter than a GOO header")?;
@@ -289,7 +281,7 @@ pub fn open(path: &Path) -> Result<GooReader> {
 
     // Every layer takes at least its 70-byte definition: a count the file
     // cannot hold is damage, not a reason to allocate.
-    let len = file.get_ref().metadata()?.len();
+    let len = file.metadata()?.len();
     if u64::from(count) * LAYER_DEF_SIZE as u64 > len {
         bail!("the header says {count} layers; a {len}-byte file cannot hold them");
     }
@@ -339,7 +331,7 @@ pub fn open(path: &Path) -> Result<GooReader> {
         layers,
     };
     Ok(GooReader {
-        file,
+        file: BufReader::with_capacity(1 << 16, file),
         info,
         offsets,
         previews: [large, small],

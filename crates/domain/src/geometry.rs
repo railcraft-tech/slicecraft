@@ -104,6 +104,12 @@ impl Bounds {
         max: [f64::NEG_INFINITY; 3],
     };
 
+    /// How far `p` is from the box: 0 inside it.
+    pub fn distance(&self, p: Vec3) -> f64 {
+        let gap = |i: usize| (self.min[i] - p[i]).max(p[i] - self.max[i]).max(0.0);
+        length([gap(0), gap(1), gap(2)])
+    }
+
     pub fn is_empty(&self) -> bool {
         (0..3).any(|i| self.min[i] > self.max[i])
     }
@@ -323,7 +329,9 @@ impl Transform {
             .map(str::parse)
             .collect::<Result<_, _>>()
             .ok()?;
-        if values.len() != 12 {
+        // Vertices are f32: a value past that, NaN, or infinity places
+        // nothing anywhere.
+        if values.len() != 12 || !values.iter().all(|v| (*v as f32).is_finite()) {
             return None;
         }
         let mut out = Self::IDENTITY;
@@ -407,5 +415,11 @@ mod tests {
         let (a, b) = (back.apply([1.0, 2.0, 3.0]), t.apply([1.0, 2.0, 3.0]));
         assert!((0..3).all(|i| (a[i] - b[i]).abs() < 1e-7));
         assert_eq!(Transform::IDENTITY.to_3mf(), "1 0 0 0 1 0 0 0 1 0 0 0");
+        for bad in ["NaN", "inf", "-inf", "1e300"] {
+            assert_eq!(
+                Transform::from_3mf(&format!("1 0 0 0 1 0 0 0 1 {bad} 0 0")),
+                None
+            );
+        }
     }
 }

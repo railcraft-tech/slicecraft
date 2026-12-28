@@ -46,7 +46,8 @@ pub fn object_path(index: usize) -> String {
 }
 
 /// How hard [`write_with`] compresses. Pictures are always stored as they are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Compression {
     /// Deflate level 5: on mesh XML as small as level 6, the slicers' level
     /// (0.1 % larger), in 60 % of the time.
@@ -434,14 +435,14 @@ fn write_entry<W: Write + Seek>(
     let bound = text_bound + text_bound / 64 + 64 * count as u64 + 1024;
     zip.begin(name, method, bound)?;
     let threads = if count > 1 {
-        crate::parallel::threads()
+        slicecraft_application::parallel::threads()
     } else {
         1
     };
     let mut jobs = jobs.into_iter().enumerate();
     let mut crc = crc32fast::Hasher::new();
     let mut size = 0u64;
-    crate::parallel::ordered(
+    slicecraft_application::parallel::ordered(
         threads,
         || Ok(jobs.next()),
         |(index, job): (usize, Vec<Piece<'_>>)| -> Result<(Vec<u8>, crc32fast::Hasher, usize)> {

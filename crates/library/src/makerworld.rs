@@ -11,7 +11,7 @@ use url::Url;
 
 use crate::http::{Call, Http};
 use crate::{
-    float, id_text, items, leading_digits, number, on_domain, segment_after, shorten, text,
+    float, id_text, items, leading_digits, number, on_domain, segment_after, shorten, text, texts,
     Provider, Spec,
 };
 
@@ -124,8 +124,7 @@ impl Provider for MakerWorld {
         Ok(RemoteModel {
             summary: summary(&design),
             description: text(&design, "/summary").and_then(|d| shorten(&d)),
-            tags: items(&design, "/tags")
-                .filter_map(|t| t.as_str().map(str::to_string))
+            tags: texts(&design, "/tags")
                 .chain(items(&design, "/categories").filter_map(|c| text(c, "/name")))
                 .collect(),
             files: profiles.chain(raw).collect(),

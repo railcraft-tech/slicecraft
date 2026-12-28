@@ -81,6 +81,10 @@ pub struct ResinSettings {
 /// Lift, retract, and speed a tilt-vat printer's firmware expects.
 pub const TILT_VAT_MOTION: f64 = 0.05;
 
+/// Far more bottom or transition layers than any print has; past it the
+/// number is a mistake.
+const MAX_SPECIAL_LAYERS: u32 = 1000;
+
 impl Default for ResinSettings {
     /// Elegoo standard resin at 50 µm, as Chitubox's Saturn 4 Ultra 16K
     /// profile sets it.
@@ -154,16 +158,89 @@ impl ResinSettings {
         self
     }
 
+    /// Whether the print is timed by its waits rather than by a light-off
+    /// delay: any wait, bottom or normal, is set. Printers take one or the
+    /// other, so with waits the light-off delay does nothing.
+    pub fn uses_waits(&self) -> bool {
+        [
+            self.wait_before_cure,
+            self.wait_after_cure,
+            self.wait_after_lift,
+            self.bottom_wait_before_cure,
+            self.bottom_wait_after_cure,
+            self.bottom_wait_after_lift,
+        ]
+        .iter()
+        .any(|w| *w > 0.0)
+    }
+
     /// Checks the numbers a printer would refuse or misprint.
     pub fn check(&self) -> Result<(), String> {
         let positive = [
             ("layer_height", self.layer_height),
             ("exposure", self.exposure),
             ("bottom_exposure", self.bottom_exposure),
+            ("retract_speed", self.retract_speed),
+            ("bottom_retract_speed", self.bottom_retract_speed),
         ];
         for (name, v) in positive {
             if !(v.is_finite() && v > 0.0) {
                 return Err(format!("{name} must be greater than 0, not {v}"));
+            }
+        }
+        let not_negative = [
+            ("light_off_delay", self.light_off_delay),
+            ("bottom_light_off_delay", self.bottom_light_off_delay),
+            ("wait_before_cure", self.wait_before_cure),
+            ("bottom_wait_before_cure", self.bottom_wait_before_cure),
+            ("wait_after_cure", self.wait_after_cure),
+            ("bottom_wait_after_cure", self.bottom_wait_after_cure),
+            ("wait_after_lift", self.wait_after_lift),
+            ("bottom_wait_after_lift", self.bottom_wait_after_lift),
+            ("resin_price_per_litre", self.resin_price_per_litre),
+            ("resin_density", self.resin_density),
+        ];
+        // A motion stage: a height of 0 turns it off, else it needs a speed.
+        let stages = [
+            ("lift", "", self.lift_height, self.lift_speed),
+            ("lift", "2", self.lift_height2, self.lift_speed2),
+            (
+                "bottom_lift",
+                "",
+                self.bottom_lift_height,
+                self.bottom_lift_speed,
+            ),
+            (
+                "bottom_lift",
+                "2",
+                self.bottom_lift_height2,
+                self.bottom_lift_speed2,
+            ),
+            ("retract", "2", self.retract_height2, self.retract_speed2),
+            (
+                "bottom_retract",
+                "2",
+                self.bottom_retract_height2,
+                self.bottom_retract_speed2,
+            ),
+        ];
+        let refuse = |name: &str, v: f64| Err(format!("{name} must be 0 or more, not {v}"));
+        for (name, v) in not_negative {
+            if !(v.is_finite() && v >= 0.0) {
+                return refuse(name, v);
+            }
+        }
+        for (stage, n, height, speed) in stages {
+            if !(height.is_finite() && height >= 0.0) {
+                return refuse(&format!("{stage}_height{n}"), height);
+            }
+            if !(speed.is_finite() && speed >= 0.0) {
+                return refuse(&format!("{stage}_speed{n}"), speed);
+            }
+            if height > 0.0 && speed == 0.0 {
+                return Err(format!(
+                    "{stage}_speed{n} must be greater than 0 while {stage}_height{n} is {height}"
+                ));
             }
         }
         if !(0.01..=0.3).contains(&self.layer_height) {
@@ -172,32 +249,21 @@ impl ResinSettings {
                 self.layer_height
             ));
         }
+        for (name, n) in [
+            ("bottom_layers", self.bottom_layers),
+            ("transition_layers", self.transition_layers),
+        ] {
+            if n > MAX_SPECIAL_LAYERS {
+                return Err(format!(
+                    "{name} must be at most {MAX_SPECIAL_LAYERS}, not {n}"
+                ));
+            }
+        }
         if ![1, 2, 4, 8, 16].contains(&self.anti_aliasing) {
             return Err(format!(
                 "anti_aliasing must be 1, 2, 4, 8, or 16, not {}",
                 self.anti_aliasing
             ));
-        }
-        let speeds = [
-            ("lift_speed", self.lift_speed, self.lift_height),
-            ("lift_speed2", self.lift_speed2, self.lift_height2),
-            (
-                "bottom_lift_speed",
-                self.bottom_lift_speed,
-                self.bottom_lift_height,
-            ),
-            (
-                "bottom_lift_speed2",
-                self.bottom_lift_speed2,
-                self.bottom_lift_height2,
-            ),
-            ("retract_speed", self.retract_speed, 1.0),
-            ("bottom_retract_speed", self.bottom_retract_speed, 1.0),
-        ];
-        for (name, speed, height) in speeds {
-            if height > 0.0 && !(speed.is_finite() && speed > 0.0) {
-                return Err(format!("{name} must be greater than 0"));
-            }
         }
         Ok(())
     }
@@ -230,5 +296,47 @@ mod tests {
         assert_eq!(s.exposure, 2.5);
         assert!(s.set("exposre", &serde_json::json!(1)).is_err());
         assert!(s.set("bottom_layers", &serde_json::json!("x")).is_err());
+    }
+
+    #[test]
+    fn values_that_misprint_are_refused_by_name() {
+        for (key, value) in [
+            ("wait_before_cure", serde_json::json!(-5)),
+            ("transition_layers", serde_json::json!(u32::MAX)),
+            ("bottom_layers", serde_json::json!(5000)),
+            ("retract_speed2", serde_json::json!(0)),
+            ("bottom_lift_height", serde_json::json!(-1)),
+            ("resin_density", serde_json::json!(-1)),
+            ("retract_speed", serde_json::json!(0)),
+        ] {
+            let mut s = ResinSettings::default();
+            s.set(key, &value).unwrap();
+            let err = s.check().unwrap_err();
+            assert!(err.contains(key), "{key}: {err}");
+        }
+        ResinSettings::default().for_tilt_vat().check().unwrap();
+        // A stage that is off needs no speed.
+        let off = ResinSettings {
+            retract_height2: 0.0,
+            retract_speed2: 0.0,
+            ..ResinSettings::default()
+        };
+        off.check().unwrap();
+    }
+
+    #[test]
+    fn a_light_off_delay_counts_only_without_waits() {
+        let time = |wait: f64, delay: f64| {
+            let s = ResinSettings {
+                wait_before_cure: wait,
+                bottom_wait_before_cure: wait,
+                light_off_delay: delay,
+                bottom_light_off_delay: delay,
+                ..ResinSettings::default()
+            };
+            crate::resin::PrintPlan::new(&s, 1.0).duration(&s, None)
+        };
+        assert_eq!(time(2.0, 5.0), time(2.0, 0.0));
+        assert!((time(0.0, 5.0) - time(0.0, 0.0) - 100.0).abs() < 1e-6);
     }
 }

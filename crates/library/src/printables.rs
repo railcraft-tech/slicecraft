@@ -11,9 +11,9 @@ use serde_json::{json, Value};
 use slicecraft_application::ports::{Handle, PrintDetails, RemoteFile, RemoteModel, RemoteSummary};
 use url::Url;
 
-use crate::http::{refused, Call, Http};
+use crate::http::{misunderstood, refused, Call, Http};
 use crate::{
-    float, id_text, items, leading_digits, number, on_domain, segment_after, shorten, text,
+    clean, float, id_text, items, leading_digits, number, on_domain, segment_after, shorten, text,
     Provider, Spec,
 };
 
@@ -43,24 +43,45 @@ macro_rules! summary_fields {
     };
 }
 
-/// How a model, or one G-code, prints.
-macro_rules! print_fields {
+macro_rules! file_fields {
     () => {
-        "printDuration weight printer { name }"
+        "id name fileSize filePreviewPath"
     };
 }
 
+/// A model with everything Printables says about printing it.
 const MODEL: &str = concat!(
     "query Model($id: ID!) { print(id: $id) { ",
     summary_fields!(),
-    " summary tags { name } category { name } numPieces nozzleDiameters layerHeights \
-     materials { name } ",
-    print_fields!(),
-    " stls { id name fileSize filePreviewPath } otherFiles { id name fileSize filePreviewPath } \
-     gcodes { id name fileSize filePreviewPath layerHeight nozzleDiameter material { name } ",
-    print_fields!(),
-    " } slas { id name fileSize filePreviewPath layerHeight ",
-    print_fields!(),
+    " terms: license { disallowRemixing } summary tags { name } category { name } \
+     numPieces nozzleDiameters layerHeights materials { name } \
+     printDuration weight printer { name } \
+     stls { ",
+    file_fields!(),
+    " } otherFiles { ",
+    file_fields!(),
+    " } gcodes { ",
+    file_fields!(),
+    " layerHeight nozzleDiameter material { name } printDuration weight printer { name } } \
+     slas { ",
+    file_fields!(),
+    " layerHeight printDuration printer { name } } } }"
+);
+
+/// A model without the parts that are only nice to have. Printables renames
+/// and drops fields, and one it does not know fails the whole query; the
+/// title, the license, and the files must not go with it.
+const MODEL_ONLY: &str = concat!(
+    "query ModelOnly($id: ID!) { print(id: $id) { ",
+    summary_fields!(),
+    " summary stls { ",
+    file_fields!(),
+    " } otherFiles { ",
+    file_fields!(),
+    " } gcodes { ",
+    file_fields!(),
+    " } slas { ",
+    file_fields!(),
     " } } }"
 );
 
@@ -164,6 +185,15 @@ fn print_details(v: &Value) -> PrintDetails {
     }
 }
 
+/// `query` about the model `id`, or why Printables does not take the query.
+fn ask(http: &Http, query: &str, id: &str) -> Result<std::result::Result<Value, String>> {
+    let request = http.post(&http.api("/graphql/")?).set("Origin", ORIGIN);
+    match http.graphql_reply(Call::Cached, request, query, json!({"id": id})) {
+        Err(e) if misunderstood(&e) => Ok(Err(e.to_string())),
+        other => other,
+    }
+}
+
 impl Provider for Printables {
     fn search(&self, http: &Http, query: &str, limit: usize) -> Result<Vec<RemoteSummary>> {
         let request = http.post(&http.api("/graphql/")?).set("Origin", ORIGIN);
@@ -181,8 +211,16 @@ impl Provider for Printables {
     }
 
     fn model(&self, http: &Http, id: &str) -> Result<RemoteModel> {
-        let request = http.post(&http.api("/graphql/")?).set("Origin", ORIGIN);
-        let data = http.graphql(Call::Cached, request, MODEL, json!({"id": id}))?;
+        let mut notes = Vec::new();
+        let data = match ask(http, MODEL, id)? {
+            Ok(data) => data,
+            Err(why) => {
+                notes.push(format!(
+                    "print details and tags are missing: Printables changed its API ({why})"
+                ));
+                ask(http, MODEL_ONLY, id)?.map_err(|e| anyhow!("printables: {e}"))?
+            }
+        };
         let print = &data["print"];
         if print.is_null() {
             bail!("printables has no model {id}");
@@ -210,8 +248,15 @@ impl Provider for Printables {
                 })
             })
             .collect();
+        if !http.has_secret("token") {
+            notes.push(format!(
+                "without a token only files of older uploads download (from their direct address); set {}, or download in a browser from {ORIGIN}/model/{id}/files",
+                http.where_to_set("token")
+            ));
+        }
         Ok(RemoteModel {
             summary: summary(print),
+            remixes: print["terms"]["disallowRemixing"].as_bool().map(|no| !no),
             description: text(print, "/summary").and_then(|d| shorten(&d)),
             tags: items(print, "/tags")
                 .chain(std::iter::once(&print["category"]))
@@ -219,12 +264,7 @@ impl Provider for Printables {
                 .collect(),
             print: print_details(print),
             files,
-            note: (!http.has_secret("token")).then(|| {
-                format!(
-                    "without a token only files of older uploads download (from their direct address); set {}",
-                    http.where_to_set("token")
-                )
-            }),
+            note: (!notes.is_empty()).then(|| notes.join(". ")),
         })
     }
 
@@ -249,14 +289,14 @@ impl Provider for Printables {
                 .save(http.get(direct), to)
                 .with_context(|| format!("{error:#}; the file's direct address failed too"));
         }
-        let what = if http.has_secret("token") {
-            "The token may have expired: copy auth.access_token again from www.printables.com"
+        let otherwise = if http.has_secret("token") {
+            "the token may have expired: copy auth.access_token again from www.printables.com"
                 .to_string()
         } else {
-            format!("Set {}", http.where_to_set("token"))
+            format!("set {}", http.where_to_set("token"))
         };
         Err(error.context(format!(
-            "{what}, or download it in a browser from {ORIGIN}/model/{print}/files"
+            "Printables gives this file only to a signed-in visitor. Download it in a browser from {ORIGIN}/model/{print}/files, or {otherwise}"
         )))
     }
 }
@@ -278,6 +318,7 @@ fn link(http: &Http, print: &str, kind: &str, id: &str) -> Result<String> {
         let messages: Vec<_> = items(reply, "/errors")
             .flat_map(|e| items(e, "/messages"))
             .filter_map(Value::as_str)
+            .map(clean)
             .collect();
         return Err(NoLink(messages.join(", ")).into());
     }
@@ -298,7 +339,7 @@ mod tests {
             json!({"data": {"print": {
                 "id": "77", "name": "Benchy", "slug": "benchy",
                 "user": {"handle": "h", "publicUsername": "Maker"},
-                "license": {"name": "CC BY"}, "price": null, "likesCount": 5,
+                "license": {"name": "CC BY"}, "terms": {"disallowRemixing": true}, "price": null, "likesCount": 5,
                 "image": {"filePath": "media/prints/77/images/b.jpg"},
                 "summary": "A boat", "tags": [{"name": "boat"}], "category": {"name": "Test Models"},
                 "printDuration": "2.5", "weight": "29.00", "numPieces": 0, "nozzleDiameters": ["0.40"],
@@ -340,6 +381,7 @@ mod tests {
             Some("https://media.printables.com/media/prints/77/images/b.jpg")
         );
         assert_eq!(model.tags, ["boat", "Test Models"]);
+        assert_eq!(model.remixes, Some(false));
         let p = &model.print;
         assert_eq!(
             (
@@ -389,6 +431,32 @@ mod tests {
         assert_eq!(
             server.request("/media/benchy.stl").header("authorization"),
             None
+        );
+    }
+
+    #[test]
+    fn a_field_printables_dropped_costs_only_the_print_details() {
+        let server = Server::start();
+        server.post(
+            "/graphql/",
+            "query ModelOnly",
+            json!({"data": {"print": {"id": "77", "name": "Benchy", "license": {"name": "CC BY"},
+                "stls": [{"id": "5", "name": "benchy.stl"}]}}}),
+        );
+        // How it answers a query with a field it does not have.
+        let e = r#"{"errors":[{"message":"Cannot query field 'weight' on type 'SLAType'."}]}"#;
+        server.status("POST", "/graphql/", 400, e);
+        let model = library(&server, "printables", &[("token", "t")])
+            .model("77")
+            .unwrap();
+        assert_eq!(model.summary.title, "Benchy");
+        assert_eq!(model.summary.license.as_deref(), Some("CC BY"));
+        assert_eq!(model.files[0].name, "benchy.stl");
+        assert_eq!(model.remixes, None);
+        let note = model.note.unwrap();
+        assert!(
+            note.contains("print details") && note.contains("SLAType"),
+            "{note}"
         );
     }
 

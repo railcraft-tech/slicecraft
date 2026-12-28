@@ -18,15 +18,20 @@ use schemars::{JsonSchema, SchemaGenerator};
 use serde::Serialize;
 use serde_json::Value;
 
+use slicecraft_application::task::Task;
+
 use crate::commands::output::Frontend;
-use crate::commands::{Returns, Tool};
+use crate::commands::{results_schema, Returns, Tool};
 
 use super::api::{script_tools, Kind, EXPOSED, PACKAGES};
 use super::{engine, Limits, Session};
 
-/// Everything a script can use.
+/// Everything a script can use, or the index of it.
 #[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 pub struct Reference {
+    /// In the index, whose entries are cut to a line: how to read one in full.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
     /// One function per MCP tool: `name(#{ ... })` or `name()`.
     pub tools: Vec<ToolDoc>,
     /// Helper functions.
@@ -56,6 +61,7 @@ pub struct ToolDoc {
     /// What the tool does.
     pub description: String,
     /// Keys of the argument map.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub arguments: Vec<ArgumentDoc>,
     /// What the call returns: a data type name, `String`, or `Artifact`.
     pub returns: String,
@@ -85,6 +91,7 @@ pub struct FunctionDoc {
     /// Name, parameters with types, and the return type.
     pub signature: String,
     /// Parameters in order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<ParamDoc>,
     /// Rhai type of the result; `()` for none.
     pub returns: String,
@@ -170,11 +177,11 @@ pub struct EntryDoc {
 
 /// Build the reference. `object` keeps one entry; `builtins` adds Rhai's library.
 pub fn build(cwd: &Path, object: Option<&str>, builtins: bool) -> Result<Reference> {
-    let session = Rc::new(Session::new(cwd, Frontend::Mcp, None));
+    let session = Rc::new(Session::new(cwd, Frontend::Mcp, None, Task::FREE));
     let engine = engine::build(&session, &Limits::default(), cwd);
     let metadata: Value = serde_json::from_str(&engine.gen_fn_metadata_to_json(builtins)?)
         .context("Rhai metadata is not JSON")?;
-    let mut generator = SchemaGenerator::default();
+    let mut generator = results_schema();
     let mut reference = Reference {
         tools: script_tools()
             .map(|t| tool_doc(t, &mut generator))
@@ -274,9 +281,52 @@ pub fn build(cwd: &Path, object: Option<&str>, builtins: bool) -> Result<Referen
     Ok(reference)
 }
 
+/// The first sentence of a description, whose lines are wrapped comments.
+fn first_sentence(text: &str) -> String {
+    let paragraph: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .take_while(|l| !l.is_empty() && !l.starts_with(['#', '`', '-']))
+        .collect();
+    let line = paragraph.join(" ");
+    match line.find(". ") {
+        Some(end) => line[..=end].to_string(),
+        None => line.to_string(),
+    }
+}
+
+/// The reference cut to a line per entry: names, signatures, and what each
+/// is for, without arguments, members, and fields.
+pub fn index(mut r: Reference) -> Reference {
+    r.index = Some(
+        "Each entry is cut to a line. script_reference with object NAME (a tool, function, type, or data type) gives it in full, with a tool's arguments and the fields of what it returns; all gives every entry in full.".into(),
+    );
+    for t in &mut r.tools {
+        t.description = first_sentence(&t.description);
+        t.arguments.clear();
+    }
+    for f in r.functions.iter_mut().chain(&mut r.builtins) {
+        f.doc = first_sentence(&f.doc);
+        f.params.clear();
+    }
+    for t in &mut r.types {
+        t.doc = first_sentence(&t.doc);
+        for m in &mut t.members {
+            m.doc = first_sentence(&m.doc);
+        }
+    }
+    for d in &mut r.data_types {
+        d.doc = first_sentence(&d.doc);
+        d.fields.clear();
+        d.variants.clear();
+    }
+    r
+}
+
 /// Keep the one entry called `name`, and the data types it refers to.
 fn only(r: Reference, name: &str) -> Result<Reference> {
     let mut out = Reference {
+        index: None,
         tools: r.tools.iter().filter(|t| t.name == name).cloned().collect(),
         functions: r
             .functions
@@ -491,6 +541,10 @@ fn tool_doc(tool: &Tool, generator: &mut SchemaGenerator) -> ToolDoc {
 fn returns_text(returns: Returns, generator: &mut SchemaGenerator) -> String {
     match returns {
         Returns::Data(schema) => type_text(schema(generator).as_value()),
+        Returns::Pictured(schema) => format!(
+            "{} with picture: Artifact (PNG)",
+            type_text(schema(generator).as_value())
+        ),
         Returns::Text => "String".into(),
         Returns::Picture => "Artifact".into(),
         Returns::Run => "what the script emits".into(),
@@ -656,8 +710,81 @@ fn data_types(generator: &mut SchemaGenerator) -> Vec<DataTypeDoc> {
     out
 }
 
+/// The index as Markdown: a bullet per entry.
+fn index_markdown(r: &Reference, how: &str) -> String {
+    let mut o = format!("{how}\n");
+    let mut section = |title: &str, lines: Vec<String>| {
+        if !lines.is_empty() {
+            o.push_str(&format!("\n# {title}\n\n{}\n", lines.join("\n")));
+        }
+    };
+    let line = |code: &str, doc: &str| {
+        if doc.is_empty() {
+            format!("- `{code}`")
+        } else {
+            format!("- `{code}`: {}", doc.replace('\n', " "))
+        }
+    };
+    section(
+        "Tools: name(#{ key: value, ... })",
+        r.tools
+            .iter()
+            .map(|t| line(&format!("{} -> {}", t.name, t.returns), &t.description))
+            .collect(),
+    );
+    section(
+        "Functions",
+        r.functions
+            .iter()
+            .map(|f| line(&f.signature, &f.doc))
+            .collect(),
+    );
+    section(
+        "Types",
+        r.types
+            .iter()
+            .flat_map(|t| {
+                std::iter::once(line(&t.name, &t.doc)).chain(
+                    t.members
+                        .iter()
+                        .map(|m| format!("  {}", line(&m.signature, &m.doc))),
+                )
+            })
+            .collect(),
+    );
+    let names = |it: Vec<&str>| {
+        if it.is_empty() {
+            Vec::new()
+        } else {
+            vec![it.join(", ")]
+        }
+    };
+    section(
+        "Data types",
+        names(r.data_types.iter().map(|d| d.name.as_str()).collect()),
+    );
+    let entries = |list: &[EntryDoc]| {
+        list.iter()
+            .map(|e| line(&e.name, &e.summary))
+            .collect::<Vec<_>>()
+    };
+    section("Constants and built-ins", entries(&r.constants));
+    section("Map shapes", entries(&r.map_shapes));
+    section(
+        "Rhai built-in functions",
+        r.builtins
+            .iter()
+            .map(|f| line(&f.signature, &f.doc))
+            .collect(),
+    );
+    o
+}
+
 /// The reference as Markdown, for people and for agents reading text.
 pub fn markdown(r: &Reference) -> String {
+    if let Some(how) = &r.index {
+        return index_markdown(r, how);
+    }
     let mut o = String::new();
     let cell = |s: &str| s.replace('|', "\\|").replace('\n', " ");
     if !r.tools.is_empty() {

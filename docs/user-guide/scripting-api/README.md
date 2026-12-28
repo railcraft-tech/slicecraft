@@ -2,7 +2,7 @@
 
 `slicecraft script run` and the MCP tool `script_run` run a [Rhai](https://rhai.rs) script in a working directory. Every MCP tool except `script_run` is a function in it, under the same name, taking the same arguments as a map without `cwd`. A script can only use what this index lists; `slicecraft script api NAME` (MCP: `script_api`) prints one page.
 
-`slicecraft script reference [NAME]` (MCP: `script_reference`) prints the complete reference generated from the code: every tool function with its arguments and the data it returns, every helper function with parameter names, types, and return type, every type's methods and properties, and every result structure with its fields — each with the doc comment written next to it in the Rust source. `--format json` gives the same as data; `--builtins` adds Rhai's own library.
+`slicecraft script reference [NAME]` (MCP: `script_reference`) prints the reference generated from the code. Without a name it is an index, one line per entry; with a name that entry in full; with `--all` (MCP: `all`) every entry in full: every tool function with its arguments and the data it returns, every helper function with parameter names, types, and return type, every type's methods and properties, and every result structure with its fields — each with the doc comment written next to it in the Rust source. `--format json` gives the same as data; `--builtins` adds Rhai's own library.
 
 | Page | What it covers |
 |---|---|

@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use slicecraft_application::task::Task;
+
 use crate::commands::output::{Frontend, Outcome, Product};
 
 use super::api::{script_tools, EXPOSED, INDEX};
@@ -15,7 +17,7 @@ fn eval(dir: &Path, source: &str) -> Outcome {
             limits: Limits::default(),
             output_dir: None,
             frontend: Frontend::Mcp,
-            progress: None,
+            task: Task::FREE,
         },
     )
 }
@@ -45,6 +47,34 @@ fn tools_are_functions_and_return_data() {
     let list = eval(&dir, "printers_list().len()");
     assert_eq!(list.code, 0, "{}", list.notes);
     assert_eq!(printed(&list).trim(), "2");
+}
+
+#[test]
+fn a_picture_with_data_is_a_field_of_it_and_both_are_emitted() {
+    let dir = crate::commands::output::ScratchDir::new("script-pictured");
+    let gcode = crate::commands::tests::ONE_LAYER;
+    std::fs::write(dir.join("a.gcode"), gcode).unwrap();
+    let out = eval(
+        &dir,
+        r#"let l = fdm_layer(#{ input: "a.gcode", index: 0, size: 32, output: "inline" });
+           print(`${l.pieces.len()} ${l.picture.name}`);
+           emit([l, #{ done: true }]);"#,
+    );
+    assert_eq!(out.code, 0, "{}", out.notes);
+    let out = out.deliver(Frontend::Mcp);
+    assert!(
+        out.stdout.starts_with("2 a-layer-0.png\n{\"frame\":"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("picture"), "{}", out.stdout);
+    assert!(
+        out.stdout.trim_end().ends_with("{\"done\":true}"),
+        "{}",
+        out.stdout
+    );
+    assert_eq!(out.images.len(), 1);
+    assert!(!dir.join("a-layer-0.png").exists(), "inline writes nothing");
 }
 
 #[test]
@@ -201,7 +231,7 @@ fn the_reference_documents_everything_from_the_code() {
 #[test]
 fn tool_functions_carry_their_docs_in_the_rhai_metadata() {
     let dir = std::env::temp_dir();
-    let session = std::rc::Rc::new(super::Session::new(&dir, Frontend::Mcp, None));
+    let session = std::rc::Rc::new(super::Session::new(&dir, Frontend::Mcp, None, Task::FREE));
     let engine = super::engine::build(&session, &Limits::default(), &dir);
     let meta: serde_json::Value =
         serde_json::from_str(&engine.gen_fn_metadata_to_json(false).unwrap()).unwrap();

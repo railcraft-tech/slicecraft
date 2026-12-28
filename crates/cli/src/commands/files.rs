@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use slicecraft_application::fdm::paint::PaintCache;
+use slicecraft_application::task::Task;
 use slicecraft_domain::scene::{Change, Outline, Scene};
 use slicecraft_formats::mesh_file::{self, MeshFormat};
 use slicecraft_formats::orca::{self, Project};
@@ -38,15 +39,6 @@ const CACHED_FILES: usize = 2;
 pub use slicecraft_formats::threemf::Compression;
 
 /// `normal`, `fast`, or `stored`.
-pub fn parse_compression(text: &str) -> Result<Compression> {
-    Ok(match text {
-        "normal" => Compression::Normal,
-        "fast" => Compression::Fast,
-        "stored" => Compression::Stored,
-        other => bail!("compression '{other}': use normal, fast, or stored"),
-    })
-}
-
 /// What identifies a file's contents: device, inode, length, and mtime.
 type FileKey = (u64, u64, u64, i128);
 
@@ -234,40 +226,40 @@ pub fn memory_name(path: &Path) -> Option<&str> {
     path.to_str()?.strip_prefix(MEM)
 }
 
-/// Where progress lines go: an MCP client's progress notifications.
-pub type Progress = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
-
 /// Reads and writes projects and meshes: files, and in a script run, memory.
-/// It also carries where progress goes, when someone listens.
+/// It also carries the caller's [`Task`]: whether to stop, and who hears
+/// progress.
 #[derive(Clone)]
 pub struct Files<'a> {
     memory: Option<&'a Memory>,
-    progress: Option<Progress>,
+    task: Task,
 }
 
 impl<'a> Files<'a> {
-    /// Files on disk only, no progress.
+    /// Files on disk only, for a caller that never stops the work and hears
+    /// no progress.
     pub const DISK: Files<'static> = Files {
         memory: None,
-        progress: None,
+        task: Task::FREE,
     };
 
     pub fn with_memory(memory: &'a Memory) -> Self {
         Self {
             memory: Some(memory),
-            progress: None,
+            task: Task::FREE,
         }
     }
 
-    /// The same, reporting progress to `progress`.
-    pub fn with_progress(mut self, progress: Option<Progress>) -> Self {
-        self.progress = progress;
+    /// The same, working for `task`.
+    pub fn for_task(mut self, task: Task) -> Self {
+        self.task = task;
         self
     }
 
-    /// Where progress goes, if anywhere.
-    pub fn progress(&self) -> Option<Progress> {
-        self.progress.clone()
+    /// The caller's hold on the work: commands check it and tell it their
+    /// progress.
+    pub fn task(&self) -> &Task {
+        &self.task
     }
 
     fn name<'p>(&self, path: &'p Path) -> Result<Option<&'p str>> {
@@ -426,10 +418,11 @@ impl<'a> Files<'a> {
                 Ok(written(&file, replaced))
             }
             How::Project {
-                project,
+                mut project,
                 reuse: Some(reuse),
             } => {
                 let replaced = file.exists();
+                let warning = super::fdm::record_changes(&mut project, &self.task)?;
                 orca::write_reusing(
                     &project,
                     &file,
@@ -438,7 +431,7 @@ impl<'a> Files<'a> {
                     &reuse,
                 )?;
                 Ok(format!(
-                    "{}plate pictures are left out; the slicer draws them when it saves\n",
+                    "{}plate pictures are left out; the slicer draws them when it saves\n{warning}",
                     written(&file, replaced)
                 ))
             }
@@ -476,7 +469,7 @@ impl<'a> Files<'a> {
     pub fn write(
         &self,
         cwd: &Path,
-        project: Project,
+        mut project: Project,
         output: &Path,
         compression: Compression,
     ) -> Result<String> {
@@ -513,12 +506,13 @@ impl<'a> Files<'a> {
         let file = place(cwd, output);
         match MeshFormat::of_path(&file)? {
             MeshFormat::ThreeMf => {
+                let warning = super::fdm::record_changes(&mut project, &self.task)?;
                 let note = super::fdm::write_project(&project, &file, compression)?;
                 // Read back, an STL is one merged object: only projects are kept.
                 if let Some(m) = self.memory {
                     m.remember(&file, &project);
                 }
-                Ok(note)
+                Ok(format!("{note}{warning}"))
             }
             MeshFormat::Stl => {
                 let replaced = file.exists();

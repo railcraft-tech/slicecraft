@@ -1,6 +1,8 @@
 //! How big something should become: a factor, a size along one axis, the
 //! longest side, or a box to fit into, and the point that stays put.
 
+use serde::Deserialize;
+
 use crate::geometry::{Bounds, Transform, Vec3};
 
 const AXES: [&str; 3] = ["X", "Y", "Z"];
@@ -82,7 +84,8 @@ pub fn axis_name(axis: usize) -> &'static str {
 }
 
 /// The point that stays where it is.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Pivot {
     /// The middle of the bottom: XY centre, lowest Z. What stands on the bed
     /// stays on the bed, in its place.
@@ -93,14 +96,6 @@ pub enum Pivot {
 }
 
 impl Pivot {
-    pub fn parse(text: &str) -> Result<Self, String> {
-        match text.trim() {
-            "bottom" => Ok(Self::Bottom),
-            "center" | "centre" => Ok(Self::Center),
-            other => Err(format!("pivot '{other}': use bottom or center")),
-        }
-    }
-
     pub fn point(self, b: &Bounds) -> Vec3 {
         let c = b.center();
         match self {
@@ -153,7 +148,5 @@ mod tests {
         assert_eq!(after.max, [40.0, 50.0, 20.0]);
         let after = b.transformed(&Pivot::Center.scale(&b, [0.5; 3]));
         assert_eq!(after.center(), b.center());
-        assert_eq!(Pivot::parse("centre"), Ok(Pivot::Center));
-        assert!(Pivot::parse("top").is_err());
     }
 }

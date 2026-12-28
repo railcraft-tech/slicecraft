@@ -4,17 +4,21 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use serde::Deserialize;
+use slicecraft_application::fdm::edit::Frame;
+use slicecraft_application::fdm::ops::PaintOp;
+use slicecraft_application::fdm::Show;
 use slicecraft_application::mesh::{self, Step};
+use slicecraft_application::resin::layers::Sampling;
 use slicecraft_domain::printer::{self, Printer};
-use slicecraft_domain::resize::Resize;
+use slicecraft_domain::resize::{Pivot, Resize};
 use slicecraft_domain::units::{parse_mm, parse_vec3};
 use slicecraft_domain::view::ViewFrame;
+use slicecraft_formats::orca::Project;
 use slicecraft_render::{draw_grid, preview_png, SoftwareRenderer, View};
 
-use super::args::OutputFormat;
-use super::fdm::PaintOp;
+use super::args::{self, one_of, OutputFormat};
 use super::files::{Compression, Files};
 use super::output::{place, MediaType, Outcome, Target};
 
@@ -55,6 +59,10 @@ pub struct TransformArgs {
     #[arg(long = "step", value_name = "STEP")]
     #[serde(default)]
     pub step: Vec<String>,
+    /// human or json.
+    #[arg(long, value_enum, default_value_t)]
+    #[serde(default)]
+    pub format: OutputFormat,
 }
 
 #[derive(Debug, Clone, Args, Deserialize)]
@@ -104,13 +112,15 @@ pub struct ScaleArgs {
     pub target: Vec<String>,
     /// Scale the targets as one group.
     #[arg(long)]
-    pub together: Option<bool>,
-    /// bottom (objects, the whole model) or center (parts): the point that stays.
-    #[arg(long)]
-    pub pivot: Option<String>,
+    #[serde(default)]
+    pub together: bool,
+    /// The point that stays: bottom for objects and the whole model, center for parts.
+    #[arg(long, value_parser = one_of::<Pivot>(args::PIVOTS))]
+    pub pivot: Option<Pivot>,
     /// Arrange the objects on the bed afterwards.
     #[arg(long)]
-    pub arrange: Option<bool>,
+    #[serde(default)]
+    pub arrange: bool,
     /// The printer for fit bed and the fit check; defaults as in mesh size.
     #[arg(long)]
     pub printer: Option<String>,
@@ -118,6 +128,30 @@ pub struct ScaleArgs {
     #[arg(long, value_enum, default_value_t)]
     #[serde(default)]
     pub format: OutputFormat,
+}
+
+/// Which parts an STL gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Parts {
+    /// Printed parts only.
+    Printed,
+    /// Modifiers, blockers, and enforcers too.
+    All,
+}
+
+/// What a picture shows: [`Show`] without its angle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shown {
+    /// Slot colours and colour paint.
+    Colors,
+    /// Support paint.
+    Supports,
+    /// Seam paint.
+    Seam,
+    /// Downward faces that need supports.
+    Overhangs,
 }
 
 #[derive(Debug, Clone, Args, Deserialize)]
@@ -132,11 +166,15 @@ pub struct ConvertArgs {
     #[arg(long)]
     pub part: Option<String>,
     /// Coordinates of a part written alone: plate (default) or object, its object's source file.
-    #[arg(long)]
-    pub frame: Option<String>,
+    #[arg(long, value_parser = one_of::<Frame>(args::FRAMES))]
+    pub frame: Option<Frame>,
     /// printed (default: STL gets printed parts only) or all (modifiers and blockers too).
-    #[arg(long)]
-    pub parts: Option<String>,
+    #[arg(long, value_enum)]
+    pub parts: Option<Parts>,
+    /// human or json.
+    #[arg(long, value_enum, default_value_t)]
+    #[serde(default)]
+    pub format: OutputFormat,
 }
 
 #[derive(Debug, Clone, Args, Deserialize)]
@@ -147,9 +185,9 @@ pub struct RenderArgs {
     /// PNG file. inline returns the picture in the response. Defaults to <name>-<view>.png.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
-    /// iso, top, bottom, front, back, left, or right. Defaults to iso.
-    #[arg(long)]
-    pub view: Option<String>,
+    /// Where the camera looks from. Defaults to iso.
+    #[arg(long, value_parser = one_of::<View>(args::VIEWS))]
+    pub view: Option<View>,
     /// Square picture side in pixels. Defaults to 512.
     #[arg(long)]
     pub size: Option<u32>,
@@ -163,8 +201,8 @@ pub struct RenderArgs {
     #[arg(long)]
     pub grid: Option<f64>,
     /// colors (default), supports (support paint), seam (seam paint), or overhangs.
-    #[arg(long)]
-    pub show: Option<String>,
+    #[arg(long, value_enum)]
+    pub show: Option<Shown>,
     /// With show overhangs: faces flatter than this many degrees from horizontal. Defaults to 30.
     #[arg(long)]
     pub overhang_angle: Option<f64>,
@@ -178,6 +216,20 @@ fn parse_paint_op(text: &str) -> Result<PaintOp, String> {
     serde_json::from_str(text).map_err(|e| format!("paint op JSON: {e}"))
 }
 
+/// Scale factors: `1.5` or `150%` for all three axes, or `X,Y,Z`.
+fn parse_factors(text: &str) -> Result<[f64; 3]> {
+    let text = text.trim();
+    if text.contains(',') {
+        return parse_vec3(text).map_err(anyhow::Error::msg);
+    }
+    let f: f64 = text
+        .trim_end_matches('%')
+        .trim()
+        .parse()
+        .with_context(|| format!("scale '{text}': give 1.5, 150%, or X,Y,Z"))?;
+    Ok([if text.ends_with('%') { f / 100.0 } else { f }; 3])
+}
+
 pub fn parse_step(text: &str) -> Result<Step> {
     let (name, value) = match text.split_once('=') {
         Some((n, v)) => (n.trim(), Some(v.trim())),
@@ -186,19 +238,7 @@ pub fn parse_step(text: &str) -> Result<Step> {
     let need =
         || value.with_context(|| format!("step '{name}' needs a value, for example {name}=1,2,3"));
     Ok(match name {
-        "scale" => {
-            let v = need()?;
-            if v.contains(',') {
-                Step::Scale(parse_vec3(v).map_err(anyhow::Error::msg)?)
-            } else {
-                let f: f64 = v
-                    .trim_end_matches('%')
-                    .parse()
-                    .with_context(|| format!("scale '{v}'"))?;
-                let f = if v.ends_with('%') { f / 100.0 } else { f };
-                Step::Scale([f; 3])
-            }
-        }
+        "scale" => Step::Scale(parse_factors(need()?)?),
         "rotate" => Step::Rotate(parse_vec3(need()?).map_err(anyhow::Error::msg)?),
         "translate" | "move" => Step::Translate(parse_vec3(need()?).map_err(anyhow::Error::msg)?),
         "mirror" => {
@@ -237,10 +277,17 @@ pub fn info(cwd: &Path, files: &Files, args: &InfoArgs) -> Outcome {
             let min = args
                 .min_cavity
                 .unwrap_or(slicecraft_application::resin::cavities::MIN_VOLUME);
-            if step.is_nan() || step <= 0.0 || !min.is_finite() || min < 0.0 {
-                bail!("cavity_resolution must be above 0 and min_cavity 0 or more");
+            if !min.is_finite() || min < 0.0 {
+                bail!("min_cavity must be 0 or more");
             }
-            report.cavities = mesh::cavities(&scene, step, step, super::args::threads(None), min);
+            let how = Sampling {
+                layer_height: step,
+                pixel_mm: step,
+                base: None,
+                threads: args::threads(None),
+                task: files.task(),
+            };
+            report.cavities = mesh::cavities(&scene, &how, min)?;
         } else if args.cavity_resolution.is_some() || args.min_cavity.is_some() {
             bail!("cavity_resolution and min_cavity need cavities: true");
         }
@@ -262,14 +309,31 @@ pub fn transform(cwd: &Path, files: &Files, args: &TransformArgs) -> Outcome {
         // slicer's settings come through, and is written back as one.
         let mut project = files.project(cwd, &args.input)?;
         mesh::transform(&mut project.package.scene, &steps);
-        let report = mesh::report(&project.package.scene);
-        let mut text = mesh::report_text(&report);
-        for w in &project.warnings {
-            text.push_str(&format!("warning: {w}\n"));
-        }
-        let note = files.write(cwd, project, &args.output, Compression::Normal)?;
-        Ok(Outcome::data(serde_json::to_value(&report)?, text).after(&note))
+        let warnings: String = project
+            .warnings
+            .iter()
+            .map(|w| format!("warning: {w}\n"))
+            .collect();
+        written_size(cwd, files, project, &args.output, args.format, &warnings)
     })())
+}
+
+/// Write `project` and report the sizes it has now, which its outline
+/// already holds. `mesh info` checks the mesh itself.
+fn written_size(
+    cwd: &Path,
+    files: &Files,
+    project: Project,
+    output: &Path,
+    format: OutputFormat,
+    warnings: &str,
+) -> Result<Outcome> {
+    let report = mesh::size(&project.package.scene.outline(), None);
+    let note = files.write(cwd, project, output, Compression::Normal)?;
+    Ok(Outcome::report(&report, format.is_json(), || {
+        mesh::size_text(&report, &title(output))
+    })?
+    .after(&format!("{note}{warnings}")))
 }
 
 /// What a model was made for: a slicer project's printer model and preset.
@@ -365,17 +429,7 @@ fn refuse_slice_file(path: &Path) -> Result<()> {
 fn resize_of(args: &ScaleArgs, printer: &Printer) -> Result<Resize> {
     let mut given: Vec<Resize> = Vec::new();
     if let Some(text) = &args.scale {
-        let text = text.trim();
-        given.push(if text.contains(',') {
-            Resize::Factors(parse_vec3(text).map_err(anyhow::Error::msg)?)
-        } else {
-            let f: f64 = text
-                .trim_end_matches('%')
-                .trim()
-                .parse()
-                .with_context(|| format!("scale '{text}': give 1.5, 150%, or X,Y,Z"))?;
-            Resize::Factors([if text.ends_with('%') { f / 100.0 } else { f }; 3])
-        });
+        given.push(Resize::Factors(parse_factors(text)?));
     }
     for (axis, mm) in [args.width, args.depth, args.height]
         .into_iter()
@@ -410,16 +464,9 @@ pub fn scale(cwd: &Path, files: &Files, args: &ScaleArgs) -> Outcome {
         use slicecraft_application::fdm::check;
         use slicecraft_application::fdm::edit;
         use slicecraft_application::mesh::{plan_scale, ScaleReport, ScaleRequest};
-        use slicecraft_domain::resize::Pivot;
         refuse_slice_file(&args.input)?;
         refuse_slice_file(&args.output)?;
         files.guard(cwd, &args.output, &[&args.input])?;
-        let pivot = args
-            .pivot
-            .as_deref()
-            .map(Pivot::parse)
-            .transpose()
-            .map_err(anyhow::Error::msg)?;
         // Only transforms change: large files are not read in full when
         // their meshes can be copied as they are.
         let mut model = files.for_transforms(cwd, &args.input, &args.output)?;
@@ -448,13 +495,13 @@ pub fn scale(cwd: &Path, files: &Files, args: &ScaleArgs) -> Outcome {
             &ScaleRequest {
                 resize,
                 targets,
-                together: args.together.unwrap_or(false),
-                pivot,
+                together: args.together,
+                pivot: args.pivot,
             },
         )?;
         let mut warnings = plan.warnings.clone();
         let volume = printer.volume();
-        if args.arrange.unwrap_or(false) {
+        if args.arrange {
             // An FDM bed starts at 0, 0; a resin plate's centre is 0, 0.
             let (keep, origin): (Vec<[f64; 4]>, [f64; 2]) = if let Some(machine) = printer.fdm() {
                 let keep = check::keepouts(machine, None, 0)
@@ -514,9 +561,11 @@ pub fn scale(cwd: &Path, files: &Files, args: &ScaleArgs) -> Outcome {
             notes,
             warnings,
         };
-        let text = mesh::scale_text(&report, &title(&args.output));
         let note = files.write_transformed(cwd, model, &args.output, Compression::Normal)?;
-        Ok(Outcome::data(serde_json::to_value(&report)?, text).after(&note))
+        Ok(Outcome::report(&report, args.format.is_json(), || {
+            mesh::scale_text(&report, &title(&args.output))
+        })?
+        .after(&note))
     })())
 }
 
@@ -553,55 +602,22 @@ fn as_stl(
 
 pub fn convert(cwd: &Path, files: &Files, args: &ConvertArgs) -> Outcome {
     Outcome::from_result((|| {
-        use slicecraft_application::fdm::edit::{self, Frame};
-        use slicecraft_domain::scene::{Object, PartKind, Scene};
+        use slicecraft_application::fdm::edit;
+        use slicecraft_domain::scene::{PartKind, Scene};
         use slicecraft_formats::mesh_file::MeshFormat;
         files.guard(cwd, &args.output, &[&args.input])?;
         let stl = !Files::is_memory(&args.output)
             && MeshFormat::of_path(&place(cwd, &args.output))? == MeshFormat::Stl;
-        let all = match args.parts.as_deref().unwrap_or("printed") {
-            "printed" => false,
-            "all" => true,
-            other => bail!("parts '{other}': use printed or all"),
-        };
         let mut project = files.project(cwd, &args.input)?;
         if let Some(spec) = &args.part {
             // One object or part, alone, as a plain mesh of any type.
             let scene = &project.package.scene;
             let target = edit::target(scene, spec)?;
-            let o = &scene.objects[target.object];
-            let frame = Frame::parse(args.frame.as_deref().unwrap_or("plate"))?;
-            let to = match frame {
-                Frame::Plate => o.transform,
-                Frame::Object => edit::source_frame(o)
-                    .inverse()
-                    .context("the object's source frame cannot be undone")?,
-            };
-            let picked: Vec<_> = o
-                .parts
-                .iter()
-                .enumerate()
-                .filter(|(k, _)| target.part.is_none_or(|p| p == *k))
-                .map(|(_, p)| {
-                    let mut p = p.clone();
-                    // Part to object, then object to plate or to its source file.
-                    p.transform = p.transform.then(&to);
-                    p.kind = PartKind::Normal;
-                    p
-                })
-                .collect();
-            let name = match target.part {
-                Some(k) => o.parts[k].name.clone(),
-                None => o.name.clone(),
-            };
+            let alone = edit::alone(scene, target, args.frame.unwrap_or(Frame::Plate))?;
             project = slicecraft_formats::orca::Project {
                 package: slicecraft_formats::threemf::Package {
                     scene: Scene {
-                        objects: vec![Object {
-                            name,
-                            parts: picked,
-                            ..Object::default()
-                        }],
+                        objects: vec![alone],
                         ..Scene::default()
                     },
                     ..Default::default()
@@ -609,7 +625,7 @@ pub fn convert(cwd: &Path, files: &Files, args: &ConvertArgs) -> Outcome {
                 filaments: project.filaments.clone(),
                 ..Default::default()
             };
-        } else if all {
+        } else if args.parts == Some(Parts::All) {
             for p in project
                 .package
                 .scene
@@ -623,9 +639,7 @@ pub fn convert(cwd: &Path, files: &Files, args: &ConvertArgs) -> Outcome {
         if stl {
             refuse_empty_stl(&project.package.scene)?;
         }
-        let report = mesh::report(&project.package.scene);
-        let note = files.write(cwd, project, &args.output, Compression::Normal)?;
-        Ok(Outcome::data(serde_json::to_value(&report)?, mesh::report_text(&report)).after(&note))
+        written_size(cwd, files, project, &args.output, args.format, "")
     })())
 }
 
@@ -654,9 +668,7 @@ fn refuse_empty_stl(scene: &slicecraft_domain::scene::Scene) -> Result<()> {
 
 pub fn render(cwd: &Path, files: &Files, args: &RenderArgs) -> Outcome {
     Outcome::from_result((|| {
-        let view_name = args.view.as_deref().unwrap_or("iso");
-        let view = View::parse(view_name)
-            .with_context(|| format!("view '{view_name}': use {}", View::NAMES))?;
+        let view = args.view.unwrap_or_default();
         let size = args.size.unwrap_or(512).clamp(16, 4096);
         let renderer = SoftwareRenderer {
             view,
@@ -678,24 +690,12 @@ pub fn render(cwd: &Path, files: &Files, args: &RenderArgs) -> Outcome {
         let mut project = files.project(cwd, &args.input)?;
         let mut notes = String::new();
         if !args.paint.is_empty() {
-            let paint = super::fdm::PaintArgs {
-                input: args.input.clone(),
-                output: args.input.clone(),
-                object: None,
-                slot: None,
-                z: None,
-                boxed: None,
-                facing: None,
-                subdivide: None,
-                ops: args.paint.clone(),
-            };
-            let ops = super::fdm::paint_ops(cwd, files, &project, &paint)?;
-            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let ops = super::fdm::checked_ops(cwd, &project, &args.paint, None)?;
             let local = slicecraft_application::fdm::paint::PaintCache::default();
             let r = slicecraft_application::fdm::paint::paint(
                 &mut project.package.scene,
                 &ops,
-                threads,
+                args::threads(None),
                 files.paint_cache().unwrap_or(&local),
             )?;
             for o in &r.ops {
@@ -705,13 +705,11 @@ pub fn render(cwd: &Path, files: &Files, args: &RenderArgs) -> Outcome {
                 ));
             }
         }
-        use slicecraft_application::fdm::Show;
-        let show = match args.show.as_deref().unwrap_or("colors") {
-            "colors" => Show::Colors,
-            "supports" => Show::Supports,
-            "seam" => Show::Seam,
-            "overhangs" => Show::Overhangs(args.overhang_angle.unwrap_or(30.0)),
-            other => bail!("show '{other}': use colors, supports, seam, or overhangs"),
+        let show = match args.show.unwrap_or(Shown::Colors) {
+            Shown::Colors => Show::Colors,
+            Shown::Supports => Show::Supports,
+            Shown::Seam => Show::Seam,
+            Shown::Overhangs => Show::Overhangs(args.overhang_angle.unwrap_or(30.0)),
         };
         let (mut picture, used) = super::fdm::render_scene_as(
             &project.package.scene,
@@ -737,12 +735,13 @@ pub fn render(cwd: &Path, files: &Files, args: &RenderArgs) -> Outcome {
                 .file_stem()
                 .map_or("model".into(), |s| s.to_string_lossy().into_owned())
         };
-        let name = format!("{stem}-{view_name}.png");
-        let inputs: Vec<PathBuf> = if Files::is_memory(&args.input) {
-            Vec::new()
-        } else {
-            vec![place(cwd, &args.input)]
-        };
+        let name = format!("{stem}-{}.png", view.name());
+        // The model, and the pictures its paint preview reads.
+        let inputs: Vec<PathBuf> = std::iter::once(&args.input)
+            .filter(|p| !Files::is_memory(p))
+            .chain(args.paint.iter().filter_map(|op| op.image.as_ref()))
+            .map(|p| place(cwd, p))
+            .collect();
         Ok(Outcome::file(
             name.clone(),
             MediaType::Png,
@@ -790,9 +789,9 @@ mod tests {
             longest: None,
             fit: None,
             target: Vec::new(),
-            together: None,
+            together: false,
             pivot: None,
-            arrange: None,
+            arrange: false,
             printer: None,
             format: OutputFormat::Json,
         }
@@ -903,7 +902,7 @@ mod tests {
         let mut args = scale_args("mem:p", "mem:p");
         args.scale = Some("50%".into());
         args.target = vec!["1".into()];
-        args.pivot = Some("center".into());
+        args.pivot = Some(Pivot::Center);
         let o = scale(&dir, &files, &args);
         assert_eq!(o.code, 0, "{}", o.notes);
         let b = files

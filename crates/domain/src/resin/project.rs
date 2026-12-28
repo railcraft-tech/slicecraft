@@ -10,6 +10,7 @@
 use serde::Serialize;
 
 use crate::geometry::{length, sub, widen, Bounds, Vec3};
+use crate::mesh::topology::{shells, NONE};
 use crate::mesh::Mesh;
 
 /// Models on the plate, in plate coordinates (the centre of the LCD at
@@ -99,39 +100,18 @@ impl ProjectModel {
 /// The connected parts of `mesh`, as vertex indices (ascending) and
 /// triangle indices (ascending), ordered by their first triangle.
 fn components(mesh: &Mesh) -> Vec<(Vec<u32>, Vec<u32>)> {
-    let n = mesh.vertices.len();
-    let mut parent: Vec<u32> = (0..n as u32).collect();
-    fn find(parent: &mut [u32], mut x: u32) -> u32 {
-        while parent[x as usize] != x {
-            let up = parent[parent[x as usize] as usize];
-            parent[x as usize] = up;
-            x = up;
-        }
-        x
-    }
-    for t in &mesh.triangles {
-        let a = find(&mut parent, t[0]);
-        for &v in &t[1..] {
-            let b = find(&mut parent, v);
-            if a != b {
-                parent[b as usize] = a;
-            }
+    let (shell, count) = shells(&mesh.triangles, mesh.vertices.len());
+    let mut out: Vec<(Vec<u32>, Vec<u32>)> = vec![Default::default(); count];
+    let mut of_vertex = vec![NONE; mesh.vertices.len()];
+    for (k, (t, &s)) in mesh.triangles.iter().zip(&shell).enumerate() {
+        out[s as usize].1.push(k as u32);
+        for &v in t {
+            of_vertex[v as usize] = s;
         }
     }
-    let mut slot: Vec<u32> = vec![u32::MAX; n];
-    let mut out: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
-    for (k, t) in mesh.triangles.iter().enumerate() {
-        let root = find(&mut parent, t[0]) as usize;
-        if slot[root] == u32::MAX {
-            slot[root] = out.len() as u32;
-            out.push((Vec::new(), Vec::new()));
-        }
-        out[slot[root] as usize].1.push(k as u32);
-    }
-    for v in 0..n as u32 {
-        let root = find(&mut parent, v) as usize;
-        if slot[root] != u32::MAX {
-            out[slot[root] as usize].0.push(v);
+    for (v, &s) in of_vertex.iter().enumerate() {
+        if s != NONE {
+            out[s as usize].0.push(v as u32);
         }
     }
     out

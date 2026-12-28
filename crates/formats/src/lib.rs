@@ -12,7 +12,6 @@ pub mod chitubox;
 pub mod mesh_file;
 pub mod orca;
 pub mod outline;
-mod parallel;
 pub mod resin;
 pub mod stl;
 pub mod threemf;

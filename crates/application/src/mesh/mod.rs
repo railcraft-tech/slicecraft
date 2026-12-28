@@ -6,11 +6,14 @@ pub use scale::{
     plan_scale, scale_text, size, size_text, ScalePlan, ScaleReport, ScaleRequest, SizeReport,
 };
 
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use slicecraft_domain::geometry::Transform;
 use slicecraft_domain::geometry::{Bounds, Vec3};
 use slicecraft_domain::mesh::{Mesh, MeshStats};
 use slicecraft_domain::scene::{ObjectInfo, Scene};
+
+use crate::resin::layers::Sampling;
 
 /// One step of a transform, applied in the order given.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,30 +95,18 @@ pub struct ObjectCavities {
     pub report: crate::resin::cavities::CavityReport,
 }
 
-/// Cavities of every object's printed parts, sliced every `layer_height`
-/// mm at `pixel_mm` pixels; those under `min_volume` mm³ only counted.
-pub fn cavities(
-    scene: &Scene,
-    layer_height: f64,
-    pixel_mm: f64,
-    threads: usize,
-    min_volume: f64,
-) -> Vec<ObjectCavities> {
+/// Cavities of every object's printed parts, sliced as `how` says; those
+/// under `min_volume` mm³ only counted.
+pub fn cavities(scene: &Scene, how: &Sampling<'_>, min_volume: f64) -> Result<Vec<ObjectCavities>> {
     scene
         .objects
         .iter()
         .enumerate()
         .filter_map(|(i, o)| {
             let mesh = o.world_mesh();
-            (!mesh.is_empty()).then(|| ObjectCavities {
-                object: i,
-                report: crate::resin::cavities::cavities(
-                    &mesh,
-                    layer_height,
-                    pixel_mm,
-                    threads,
-                    min_volume,
-                ),
+            (!mesh.is_empty()).then(|| {
+                let report = crate::resin::cavities::cavities(&[&mesh], how, min_volume)?;
+                Ok(ObjectCavities { object: i, report })
             })
         })
         .collect()
@@ -183,7 +174,7 @@ pub fn overhangs(scene: &Scene, angle: f64) -> Vec<Overhangs> {
                 // inside another) does not start in mid-air.
                 let index = slicecraft_domain::resin::supports::ModelIndex::new(&narrow);
                 points.extend(
-                    slicecraft_domain::fdm::surface::minima(
+                    slicecraft_domain::mesh::topology::minima(
                         &narrow.vertices,
                         &narrow.triangles,
                         bottom,
@@ -238,7 +229,7 @@ pub fn shells(scene: &Scene) -> (Vec<ShellInfo>, Vec<usize>) {
             if !part.kind.is_solid() {
                 continue;
             }
-            let (ids, count) = slicecraft_domain::fdm::surface::shells(
+            let (ids, count) = slicecraft_domain::mesh::topology::shells(
                 &part.mesh.triangles,
                 part.mesh.vertices.len(),
             );
@@ -328,13 +319,24 @@ pub fn report_text(r: &SceneReport) -> String {
     let t = &s.topology;
     if s.triangles == 0 {
         out.push_str("empty: no triangles\n");
-    } else if t.is_watertight() && t.degenerate_triangles == 0 {
-        out.push_str(&format!("closed, {} shell(s)\n", t.shells));
     } else {
-        out.push_str(&format!(
-            "not closed: {} open, {} non-manifold, {} flipped edges, {} degenerate triangles, {} shell(s)\n",
-            t.open_edges, t.non_manifold_edges, t.flipped_edges, t.degenerate_triangles, t.shells
-        ));
+        if t.is_watertight() {
+            out.push_str("closed");
+        } else {
+            out.push_str(&format!(
+                "not closed: {} open, {} non-manifold, {} flipped edges",
+                t.open_edges, t.non_manifold_edges, t.flipped_edges
+            ));
+        }
+        out.push_str(&format!(", {} shell(s)", t.shells));
+        if t.degenerate_triangles > 0 {
+            // They have no area: no slicer minds them.
+            out.push_str(&format!(
+                "; {} degenerate triangles",
+                t.degenerate_triangles
+            ));
+        }
+        out.push('\n');
     }
     if s.volume < 0.0 {
         out.push_str("the triangles face inward: the volume is negative\n");

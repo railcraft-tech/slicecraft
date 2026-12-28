@@ -6,33 +6,33 @@ use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use serde::Serialize;
-use slicecraft_domain::fdm::surface;
 use slicecraft_domain::geometry::{closest_on_triangle, length, sub, Transform, Vec3};
-use slicecraft_domain::mesh::{Mesh, MeshBuilder};
+use slicecraft_domain::mesh::{topology, Mesh, MeshBuilder};
 use slicecraft_domain::resin::supports::{
     build_supports, support_points, ModelIndex, PointKind, SupportPoint, SupportSettings,
     SupportStats,
 };
-use slicecraft_domain::scene::{Object, Part, Scene};
+use slicecraft_domain::scene::{Object, Part, Scene, SUPPORTS_MARK};
 
 use super::islands::{islands, IslandReport};
+use super::layers::Sampling;
+use crate::task::Task;
 
 /// The name of the object supports are put in.
 pub const SUPPORTS: &str = "Supports";
-
-/// The object setting that marks supports slicecraft made, so a user's own
-/// object of that name is never taken for them.
-pub const MARK: (&str, &str) = ("slicecraft_supports", "1");
 
 /// How to add supports.
 #[derive(Debug, Clone)]
 pub struct SupportRequest {
     pub settings: SupportSettings,
-    /// Extra support points, in the scene's coordinates before the lift, on
-    /// or near the model's surface.
+    /// Leave the model where it is in X and Y instead of centring it on the
+    /// plate first.
+    pub keep_position: bool,
+    /// Extra support points, in the scene's coordinates as they are given,
+    /// on or near the model's surface.
     pub given: Vec<Vec3>,
     /// No automatic support point within `r` of these, `[x, y, z, r]`, in
-    /// the scene's coordinates before the lift.
+    /// the scene's coordinates as they are given.
     pub remove: Vec<[f64; 4]>,
     /// Layer height of the island check, mm.
     pub layer_height: f64,
@@ -49,8 +49,8 @@ pub struct SupportRequest {
 pub struct SupportReport {
     /// What the tree is made of.
     pub stats: SupportStats,
-    /// How far the model was moved up, mm.
-    pub lifted_mm: f64,
+    /// How far the model was moved, `[x, y, z]` mm: onto the middle of the plate (unless `keep_position`) and up. A place in the output less this is that place in the input.
+    pub moved_mm: Vec3,
     /// Islands the lifted model alone has, of `min_island` mm³ or more.
     pub islands_before: usize,
     /// Islands left after supports with `min_island` mm³ or more hanging on them: model regions still starting in mid-air. 0 is the goal.
@@ -71,15 +71,10 @@ pub struct SupportReport {
     pub settings: SupportSettings,
 }
 
-/// Whether `o` holds supports slicecraft made.
-pub fn is_supports(o: &Object) -> bool {
-    o.settings.iter().any(|(k, v)| k == MARK.0 && v == MARK.1)
-}
-
 /// Take out supports added earlier. Returns whether there were any.
 pub fn remove_supports(scene: &mut Scene) -> bool {
     let before = scene.objects.len();
-    scene.objects.retain(|o| !is_supports(o));
+    scene.objects.retain(|o| !o.is_supports());
     scene.objects.len() != before
 }
 
@@ -94,7 +89,7 @@ fn nearest_on(mesh: &Mesh, p: Vec3) -> Option<(Vec3, Vec3)> {
         }
     }
     let (_, q, t) = best?;
-    Some((q, surface::normal(&mesh.corners(t))))
+    Some((q, topology::normal(&mesh.corners(t))))
 }
 
 /// `mesh` with corners at one place made one vertex, when it has many more
@@ -110,32 +105,58 @@ fn welded(mesh: Mesh) -> Mesh {
     b.finish()
 }
 
-/// Add supports to `scene`: printed objects move up so their lowest point
-/// is `lift` above the pad, and an object named [`SUPPORTS`] holds the
-/// supports. Supports added earlier are replaced.
-pub fn add_supports(scene: &mut Scene, req: &SupportRequest) -> Result<SupportReport> {
+/// Move the scene so its printed parts are centred on the plate in X and Y
+/// and stand on Z = 0. Returns how far it moved.
+pub fn center_on_plate(scene: &mut Scene) -> Vec3 {
+    let b = scene.bounds();
+    if b.is_empty() {
+        return [0.0; 3];
+    }
+    let c = b.center();
+    let d = [-c[0], -c[1], -b.min[2]];
+    move_all(scene, d);
+    d
+}
+
+fn move_all(scene: &mut Scene, d: Vec3) {
+    let t = Transform::translation(d);
+    for o in &mut scene.objects {
+        o.transform = o.transform.then(&t);
+    }
+}
+
+/// Add supports to `scene`: printed objects are centred on the plate (unless
+/// `keep_position`) and move up so their lowest point is `lift` above the
+/// pad, and an object named [`SUPPORTS`] holds the supports. Supports added
+/// earlier are replaced; they come off first, so the model centres where it
+/// did then.
+pub fn add_supports(scene: &mut Scene, req: &SupportRequest, task: &Task) -> Result<SupportReport> {
     let s = &req.settings;
     s.check().map_err(anyhow::Error::msg)?;
     let replaced = remove_supports(scene);
-    let model = scene.world_mesh();
-    if model.is_empty() {
+    let bounds = scene.bounds();
+    if bounds.is_empty() {
         bail!("nothing printed to support");
     }
+    let moved = if req.keep_position {
+        [0.0; 3]
+    } else {
+        center_on_plate(scene)
+    };
+    let dz = s.pad_thickness + s.lift - (bounds.min[2] + moved[2]);
+    move_all(scene, [0.0, 0.0, dz]);
+    // From the caller's coordinates to the scene's now.
+    let placed = |x: f64, y: f64, z: f64| [x + moved[0], y + moved[1], z + moved[2] + dz];
+    task.stage("supports: reading the model");
+    let model = welded(scene.world_mesh());
     if model.signed_volume() < 0.0 {
         bail!("the model's faces point inward (its volume is negative): flip it before adding supports");
     }
-    let bottom = model.bounds().min[2];
-    let dz = s.pad_thickness + s.lift - bottom;
-    let up = Transform::translation([0.0, 0.0, dz]);
-    for o in &mut scene.objects {
-        o.transform = o.transform.then(&up);
-    }
-    let model = welded(scene.world_mesh());
     let index = ModelIndex::new(&model);
     // Points that must be held: minima (everything lifted starts in
     // mid-air, the bottom too), islands, and the caller's.
     let mut must: Vec<SupportPoint> =
-        surface::minima(&model.vertices, &model.triangles, f64::NEG_INFINITY, 0.0)
+        topology::minima(&model.vertices, &model.triangles, f64::NEG_INFINITY, 0.0)
             .into_iter()
             .map(|at| SupportPoint {
                 at,
@@ -167,7 +188,14 @@ pub fn add_supports(scene: &mut Scene, req: &SupportRequest) -> Result<SupportRe
             .flat_map(|i| i.points.iter().copied())
             .collect()
     };
-    let found = islands(&model, lh, req.pixel_mm, req.threads, Some(0.0));
+    let how = Sampling {
+        layer_height: lh,
+        pixel_mm: req.pixel_mm,
+        base: Some(0.0),
+        threads: req.threads,
+        task,
+    };
+    let found = islands(&[&model], &how)?;
     let before = found
         .islands
         .iter()
@@ -175,7 +203,7 @@ pub fn add_supports(scene: &mut Scene, req: &SupportRequest) -> Result<SupportRe
         .count();
     must.extend(counted(&found).into_iter().map(island_point));
     for g in &req.given {
-        let g = [g[0], g[1], g[2] + dz];
+        let g = placed(g[0], g[1], g[2]);
         let (at, normal) = nearest_on(&model, g).unwrap_or((g, [0.0, 0.0, -1.0]));
         must.push(SupportPoint {
             at,
@@ -188,21 +216,20 @@ pub fn add_supports(scene: &mut Scene, req: &SupportRequest) -> Result<SupportRe
             && req
                 .remove
                 .iter()
-                .any(|r| length(sub(p.at, [r[0], r[1], r[2] + dz])) <= r[3])
+                .any(|r| length(sub(p.at, placed(r[0], r[1], r[2]))) <= r[3])
     };
-    let mut points: Vec<SupportPoint> = support_points(&index, &must, s.spacing, s.overhang_angle)
-        .into_iter()
-        .filter(|p| !removed(p))
-        .collect();
-    let (mut supports, mut stats) = build_supports(&index, &points, s);
+    task.check()?;
+    task.stage("supports: placing points and branches");
+    // Told to stop, both return what they have so far; `check` drops it.
+    let stop = || task.stopped().is_some();
+    let mut points = support_points(&index, &must, s.spacing, s.overhang_angle, &stop);
+    points.retain(|p| !removed(p));
+    let (mut supports, mut stats) = build_supports(&index, &points, s, &stop);
+    task.check()?;
     // Slice model and supports together: whatever still starts in mid-air
     // gets a point, while that places more heads, twice at most.
-    let check = |supports: &Mesh| {
-        let mut both = model.clone();
-        both.append(supports);
-        islands(&both, lh, req.pixel_mm, req.threads, Some(0.0))
-    };
-    let mut after = check(&supports);
+    let check = |supports: &Mesh| islands(&[&model, supports], &how);
+    let mut after = check(&supports)?;
     for _ in 0..2 {
         let left: Vec<SupportPoint> = counted(&after)
             .into_iter()
@@ -214,13 +241,16 @@ pub fn add_supports(scene: &mut Scene, req: &SupportRequest) -> Result<SupportRe
         }
         let mut more = points.clone();
         more.extend(left);
-        let (next, next_stats) = build_supports(&index, &more, s);
+        task.check()?;
+        task.stage("supports: holding what is left");
+        let (next, next_stats) = build_supports(&index, &more, s, &stop);
+        task.check()?;
         if next_stats.points <= stats.points {
             // No new head fits: what is left stays as it is.
             break;
         }
         (points, supports, stats) = (more, next, next_stats);
-        after = check(&supports);
+        after = check(&supports)?;
     }
     let left = counted(&after);
     let tiny = after
@@ -237,12 +267,13 @@ pub fn add_supports(scene: &mut Scene, req: &SupportRequest) -> Result<SupportRe
             mesh: Arc::new(supports),
             ..Part::default()
         };
-        o.settings.push((MARK.0.into(), MARK.1.into()));
+        o.settings
+            .push((SUPPORTS_MARK.0.into(), SUPPORTS_MARK.1.into()));
         scene.objects.push(o);
     }
     Ok(SupportReport {
         stats,
-        lifted_mm: (dz * 1000.0).round() / 1000.0,
+        moved_mm: placed(0.0, 0.0, 0.0).map(|c| (c * 1000.0).round() / 1000.0 + 0.0),
         islands_before: before,
         islands_after: left.len(),
         tiny_islands_after: tiny,
@@ -262,15 +293,18 @@ pub fn add_supports(scene: &mut Scene, req: &SupportRequest) -> Result<SupportRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resin::islands::MIN_VOLUME;
+    use crate::task::Progress;
 
     fn request() -> SupportRequest {
         SupportRequest {
-            settings: SupportSettings::preset("medium").unwrap(),
+            settings: SupportSettings::default(),
+            keep_position: true,
             given: Vec::new(),
             remove: Vec::new(),
             layer_height: 0.1,
             pixel_mm: 0.1,
-            min_island: 0.03,
+            min_island: MIN_VOLUME,
             threads: 4,
         }
     }
@@ -286,22 +320,22 @@ mod tests {
             ..Scene::default()
         };
         let req = request();
-        let r = add_supports(&mut scene, &req).unwrap();
+        let r = add_supports(&mut scene, &req, &Task::FREE).unwrap();
         assert_eq!(r.islands_after, 0, "{r:?}");
         assert!(r.islands_before >= 1, "{r:?}");
         assert!(r.stats.trunks > 0 && r.stats.points > 10, "{r:?}");
-        assert!((r.lifted_mm - 6.2).abs() < 1e-9, "{r:?}");
+        assert!(r.moved_mm == [0.0, 0.0, 6.2], "{r:?}");
         assert_eq!(scene.objects.len(), 2);
-        assert!(is_supports(&scene.objects[1]));
+        assert!(scene.objects[1].is_supports());
         assert!((scene.objects[0].bounds().min[2] - 6.2).abs() < 1e-6);
         // Again: the old supports are replaced, the model is not lifted twice.
-        let r2 = add_supports(&mut scene, &req).unwrap();
+        let r2 = add_supports(&mut scene, &req, &Task::FREE).unwrap();
         assert!(r2.replaced);
         assert_eq!(scene.objects.len(), 2);
         assert!((scene.objects[0].bounds().min[2] - 6.2).abs() < 1e-6);
         // A user's own object named Supports is not taken for them.
         scene.objects[1].settings.clear();
-        let r3 = add_supports(&mut scene, &req).unwrap();
+        let r3 = add_supports(&mut scene, &req, &Task::FREE).unwrap();
         assert!(!r3.replaced);
     }
 
@@ -332,15 +366,100 @@ mod tests {
         let mut req = request();
         // In the input's coordinates: the tip at the origin, and the faces near it.
         req.remove = vec![[0.0, 0.0, 0.0, 6.0]];
-        let r = add_supports(&mut scene, &req).unwrap();
+        let r = add_supports(&mut scene, &req, &Task::FREE).unwrap();
         assert!(r.stats.overhangs > 0, "the faces still get points: {r:?}");
         // Without the removal, the faces and the tip are held.
         let mut scene = Scene {
             objects: vec![Object::from_mesh("p", m)],
             ..Scene::default()
         };
-        let r = add_supports(&mut scene, &request()).unwrap();
+        let r = add_supports(&mut scene, &request(), &Task::FREE).unwrap();
         assert_eq!(r.islands_after, 0, "{r:?}");
         assert!(r.stats.points > 5, "{r:?}");
+    }
+
+    #[test]
+    fn the_same_model_gets_the_same_supports_every_time() {
+        // Slanted faces with many triangles: their order decides where the
+        // points go, so nothing may depend on a hash map's.
+        let mut m = Mesh::default();
+        for k in 0..12 {
+            let x = f64::from(k) * 6.0;
+            let mut wedge = Mesh::cuboid([x, 0.0, 8.0], [x + 5.0, 30.0, 12.0]);
+            wedge.transform(&Transform::rotation_deg([20.0, 0.0, 0.0]));
+            m.append(&wedge);
+        }
+        let build = || {
+            let mut scene = Scene {
+                objects: vec![Object::from_mesh("wedges", m.clone())],
+                ..Scene::default()
+            };
+            let r = add_supports(&mut scene, &request(), &Task::FREE).unwrap();
+            assert!(r.stats.overhangs > 20, "{r:?}");
+            scene.objects.pop().unwrap().parts.remove(0).mesh
+        };
+        let first = build();
+        for _ in 0..3 {
+            assert!(*build() == *first, "supports differ between runs");
+        }
+    }
+
+    #[test]
+    fn a_model_is_centred_first_and_the_callers_points_follow_it() {
+        let cube = |at: f64| Mesh::cuboid([at, at, 1.0], [at + 10.0, at + 10.0, 5.0]);
+        let run = |at: f64, keep: bool, given: Vec<Vec3>| {
+            let mut scene = Scene {
+                objects: vec![Object::from_mesh("c", cube(at))],
+                ..Scene::default()
+            };
+            let req = SupportRequest {
+                keep_position: keep,
+                given,
+                ..request()
+            };
+            let r = add_supports(&mut scene, &req, &Task::FREE).unwrap();
+            (scene.objects[0].bounds(), r)
+        };
+        let (b, r) = run(50.0, false, vec![[57.5, 53.0, 1.0]]);
+        assert!((b.min[0] + 5.0).abs() < 1e-6 && (b.max[1] - 5.0).abs() < 1e-6);
+        assert!((b.min[2] - 6.2).abs() < 1e-6, "{b:?}");
+        assert_eq!(r.stats.given, 1, "{r:?}");
+        assert_eq!(r.moved_mm, [-55.0, -55.0, 5.2]);
+        let (b, _) = run(50.0, true, Vec::new());
+        assert!((b.min[0] - 50.0).abs() < 1e-6, "{b:?}");
+    }
+
+    #[test]
+    fn placing_points_and_branches_stops_when_told_to() {
+        let mesh = Mesh::cuboid([0.0, 0.0, 15.0], [20.0, 20.0, 17.0]);
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let placing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = Task::FREE
+            .heard_by({
+                let placing = placing.clone();
+                std::sync::Arc::new(move |p| {
+                    if matches!(p, Progress::Stage(s) if s.contains("placing points")) {
+                        placing.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                })
+            })
+            .cancelled_by({
+                let polls = polls.clone();
+                std::sync::Arc::new(move || {
+                    // Not until some points are placed.
+                    placing.load(std::sync::atomic::Ordering::Relaxed)
+                        && polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 10
+                })
+            });
+        let mut scene = Scene {
+            objects: vec![Object::from_mesh("plate", mesh)],
+            ..Scene::default()
+        };
+        let e = add_supports(&mut scene, &request(), &task).unwrap_err();
+        assert!(e.to_string().contains("cancelled"), "{e}");
+        // A plate this size asks for hundreds: it did not go on through them.
+        let polls = polls.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(polls < 20, "{polls}");
+        assert_eq!(scene.objects.len(), 1);
     }
 }

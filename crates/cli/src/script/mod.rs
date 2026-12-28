@@ -18,8 +18,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rhai::{Dynamic, EvalAltResult, Position, Scope};
+use slicecraft_application::task::Task;
 
-use crate::commands::files::{Memory, Progress};
+use crate::commands::files::Memory;
 use crate::commands::output::{
     write_file, written, Artifact, Frontend, Outcome, Product, ScratchDir, Target, Written,
 };
@@ -37,8 +38,9 @@ pub struct Request {
     /// Emitted files are also written here.
     pub output_dir: Option<PathBuf>,
     pub frontend: Frontend,
-    /// Hears a line after each tool call.
-    pub progress: Option<Progress>,
+    /// Who the run is for: it hears a line after each tool call, and can
+    /// stop the script and the tool it is in.
+    pub task: Task,
 }
 
 /// Rhai recurses on the native stack; an MCP blocking thread has 2 MiB.
@@ -53,9 +55,14 @@ pub fn run(cwd: &Path, request: Request) -> Outcome {
         .stack_size(SCRIPT_STACK)
         .spawn(move || run_here(&cwd, request));
     match worker {
-        Ok(handle) => handle
-            .join()
-            .unwrap_or_else(|_| Outcome::error(1, "slicecraft: script: the run crashed\n")),
+        Ok(handle) => handle.join().unwrap_or_else(|panic| {
+            let why = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(ToString::to_string))
+                .unwrap_or_else(|| "no message".into());
+            Outcome::error(1, format!("slicecraft: script: the run crashed: {why}\n"))
+        }),
         Err(err) => Outcome::error(1, format!("slicecraft: script: cannot start: {err}\n")),
     }
 }
@@ -65,9 +72,14 @@ fn run_here(cwd: &Path, request: Request) -> Outcome {
         Ok(args) => args,
         Err(err) => return Outcome::error(2, format!("slicecraft: script: ARGS: {err}\n")),
     };
-    let mut session = Session::new(cwd, request.frontend, request.output_dir);
-    session.progress = request.progress.clone();
-    let session = Rc::new(session);
+    // The tools a script calls end with it: the time limit is theirs too.
+    let task = request.task.within(request.limits.timeout);
+    let session = Rc::new(Session::new(
+        cwd,
+        request.frontend,
+        request.output_dir,
+        task,
+    ));
     let outcome = {
         let engine = engine::build(&session, &request.limits, &request.imports);
         match engine.compile(&request.source) {
@@ -103,8 +115,8 @@ pub struct Session {
     names: RefCell<BTreeSet<String>>,
     /// Projects the run holds under `mem:` names.
     pub memory: Memory,
-    /// Hears a line after each tool call.
-    pub progress: Option<Progress>,
+    /// Hears a line after each tool call, and says when to stop.
+    pub task: Task,
     /// Tool calls so far.
     pub calls: Cell<u32>,
 }
@@ -113,7 +125,7 @@ pub struct Session {
 const OUTPUT_BUDGET: usize = 512 << 20;
 
 impl Session {
-    fn new(cwd: &Path, frontend: Frontend, output_dir: Option<PathBuf>) -> Self {
+    fn new(cwd: &Path, frontend: Frontend, output_dir: Option<PathBuf>, task: Task) -> Self {
         Self {
             cwd: cwd.to_path_buf(),
             frontend,
@@ -126,7 +138,7 @@ impl Session {
             emitted: RefCell::new(Vec::new()),
             names: RefCell::new(BTreeSet::new()),
             memory: Memory::default(),
-            progress: None,
+            task,
             calls: Cell::new(0),
         }
     }
@@ -220,7 +232,19 @@ impl Session {
 
     fn emit(&self, value: Dynamic) -> Result<(), Box<EvalAltResult>> {
         if convert::holds_files(&value) {
-            for item in value.cast::<rhai::Array>() {
+            // A map's data first, then its files.
+            let items = if value.is_map() {
+                let (files, data): (rhai::Map, rhai::Map) = value
+                    .cast::<rhai::Map>()
+                    .into_iter()
+                    .partition(|(_, v)| v.is::<Artifact>());
+                std::iter::once(data.into())
+                    .chain(files.into_values())
+                    .collect()
+            } else {
+                value.cast::<rhai::Array>()
+            };
+            for item in items {
                 self.emit(item)?;
             }
             return Ok(());
@@ -324,8 +348,9 @@ fn error_text(outer: &EvalAltResult, source: &str, limits: &Limits) -> String {
         err = inner;
     }
     let message = match err {
-        EvalAltResult::ErrorTerminated(..) => {
-            format!("timed out after {} s", limits.timeout.as_secs())
+        // The engine stops a script only when its task is stopped.
+        EvalAltResult::ErrorTerminated(why, _) => {
+            format!("stopped: {why} (limit {} s)", limits.timeout.as_secs())
         }
         EvalAltResult::ErrorRuntime(value, _) => match value.read_lock::<rhai::Map>() {
             Some(map) if map.contains_key("message") => map["message"].to_string(),

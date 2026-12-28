@@ -17,6 +17,7 @@ use slicecraft_application::library::{
     DEFAULT_SECRETS, SECRETS_ENV,
 };
 use slicecraft_application::ports::{ModelLibrary, PrintDetails, RemoteModel, RemoteSummary};
+use slicecraft_application::task::Task;
 use slicecraft_library::Cache;
 
 use super::args::OutputFormat;
@@ -273,7 +274,7 @@ pub fn files(cwd: &Path, args: &FilesArgs) -> Outcome {
     })())
 }
 
-pub fn fetch(cwd: &Path, args: &FetchArgs) -> Outcome {
+pub fn fetch(cwd: &Path, task: &Task, args: &FetchArgs) -> Outcome {
     Outcome::from_result((|| {
         // Links and counts must be fresh; the reply is kept for later.
         let libs = libraries(cwd, Cached::Refresh)?;
@@ -303,8 +304,9 @@ pub fn fetch(cwd: &Path, args: &FetchArgs) -> Outcome {
         for (file, name) in chosen.iter().zip(library::file_names(&chosen)) {
             let path = directory.join(&name);
             let replaced = path.exists();
+            task.stage(&format!("downloading {name}{}", size_text(file.size)));
             let fetched = refuse_overwrite(&path, &read)
-                .and_then(|()| download(&path, |to| library.download(file, to)));
+                .and_then(|()| download(&path, task, |to| library.download(file, to)));
             let bytes = match fetched {
                 Ok(bytes) => bytes,
                 // What was written stays, and its notes with the error.
@@ -353,9 +355,31 @@ pub fn fetch(cwd: &Path, args: &FetchArgs) -> Outcome {
     })())
 }
 
+/// A file that takes no more once its task should stop, which ends the
+/// download writing to it.
+struct Stoppable<'a> {
+    to: BufWriter<fs::File>,
+    task: &'a Task,
+}
+
+impl Write for Stoppable<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.task.check().map_err(std::io::Error::other)?;
+        self.to.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.to.flush()
+    }
+}
+
 /// Stream into a `.part` file beside `path` and rename it into place, so a
 /// failed download leaves no half-written file.
-fn download(path: &Path, write: impl FnOnce(&mut dyn Write) -> Result<u64>) -> Result<u64> {
+fn download(
+    path: &Path,
+    task: &Task,
+    write: impl FnOnce(&mut dyn Write) -> Result<u64>,
+) -> Result<u64> {
     // A new file of this process's own: never one a project planted (a
     // link elsewhere), nor one a concurrent download writes.
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -369,7 +393,10 @@ fn download(path: &Path, write: impl FnOnce(&mut dyn Write) -> Result<u64>) -> R
         .open(&part)
         .with_context(|| format!("cannot write {}", part.display()))?;
     let result = (|| {
-        let mut out = BufWriter::new(file);
+        let mut out = Stoppable {
+            to: BufWriter::new(file),
+            task,
+        };
         let bytes = write(&mut out)?;
         out.flush()?;
         drop(out);
@@ -408,6 +435,12 @@ fn summary_text(s: &RemoteSummary) -> String {
 
 fn model_text(model: &RemoteModel) -> String {
     let mut out = summary_text(&model.summary);
+    if let Some(remixes) = model.remixes {
+        out += match remixes {
+            true => "  the license allows changed versions\n",
+            false => "  the license forbids changed versions\n",
+        };
+    }
     if let Some(description) = &model.description {
         out += &format!("  {description}\n");
     }
@@ -473,16 +506,18 @@ mod tests {
     fn a_failed_download_leaves_nothing_behind() {
         let dir = crate::commands::output::ScratchDir::new("library-download");
         let path = dir.join("a.stl");
-        let e = download(&path, |to| {
+        let e = download(&path, &Task::FREE, |to| {
             to.write_all(b"half")?;
             anyhow::bail!("connection lost")
         });
         assert!(e.is_err());
         assert_eq!(fs::read_dir(&*dir).unwrap().count(), 0);
-        assert_eq!(
-            download(&path, |to| Ok(to.write(b"solid")? as u64)).unwrap(),
-            5
-        );
+        let solid = |to: &mut dyn Write| Ok(to.write(b"solid")? as u64);
+        let given_up = Task::default().cancelled_by(Arc::new(|| true));
+        let e = download(&path, &given_up, solid).unwrap_err();
+        assert!(format!("{e:#}").contains("cancelled"), "{e:#}");
+        assert_eq!(fs::read_dir(&*dir).unwrap().count(), 0);
+        assert_eq!(download(&path, &Task::FREE, solid).unwrap(), 5);
         assert_eq!(fs::read(&path).unwrap(), b"solid");
     }
 

@@ -9,7 +9,7 @@ use slicecraft_application::ports::{Handle, RemoteFile, RemoteModel, RemoteSumma
 use url::Url;
 
 use crate::http::{Call, Http};
-use crate::{items, text, Provider, Spec};
+use crate::{clean, items, text, Provider, Spec};
 
 pub(crate) const SPEC: Spec = Spec {
     name: "meshy",
@@ -30,7 +30,7 @@ const SEARCHED: usize = 100;
 /// A task as a search hit or the head of a model.
 fn summary(task: &Value) -> RemoteSummary {
     let id = text(task, "/id").unwrap_or_default();
-    let kind = task["type"].as_str().unwrap_or("task");
+    let kind = text(task, "/type").unwrap_or_else(|| "task".into());
     RemoteSummary {
         title: text(task, "/input/prompt").unwrap_or_else(|| format!("{kind} {id}")),
         id,
@@ -68,7 +68,7 @@ impl Provider for Meshy {
         let request = http.get(&http.api(&format!("/openapi/v2/tasks/{id}"))?);
         // Live: a task changes until it is done, and holds signed links.
         let task = http.authorized_json(Call::Live, request, "api_key")?;
-        let status = task["status"].as_str().unwrap_or("unknown");
+        let status = text(&task, "/status").unwrap_or_else(|| "unknown".into());
         if status != "SUCCEEDED" {
             let why = text(&task, "/task_error/message")
                 .or_else(|| task["progress"].as_u64().map(|p| format!("{p}% done")))
@@ -83,7 +83,7 @@ impl Provider for Meshy {
             .flatten()
             .filter_map(|(format, url)| {
                 Some(RemoteFile {
-                    name: format!("{id}.{format}"),
+                    name: format!("{id}.{}", clean(format)),
                     handle: Handle::new(url.as_str().filter(|u| !u.is_empty())?),
                     ..Default::default()
                 })

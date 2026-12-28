@@ -11,7 +11,7 @@ use slicecraft_application::ports::{Handle, PrintDetails, RemoteFile, RemoteMode
 use url::Url;
 
 use crate::http::{Call, Http};
-use crate::{items, number, on_domain, plain, price, shorten, text, Provider, Spec};
+use crate::{clean, items, number, on_domain, plain, price, shorten, text, texts, Provider, Spec};
 
 pub(crate) const SPEC: Spec = Spec {
     name: "cults3d",
@@ -136,7 +136,7 @@ impl Provider for Cults3d {
                     .next_back()?
                     .to_string();
                 Some(RemoteFile {
-                    name: percent_decode_str(&last).decode_utf8_lossy().into_owned(),
+                    name: clean(&percent_decode_str(&last).decode_utf8_lossy()),
                     handle: Handle::new(url),
                     ..Default::default()
                 })
@@ -153,12 +153,11 @@ impl Provider for Cults3d {
         Ok(RemoteModel {
             summary: summary(&creation, Some(id)).unwrap_or_default(),
             description: text(&creation, "/description").and_then(|d| shorten(&d)),
-            tags: items(&creation, "/tags")
-                .filter_map(|t| t.as_str().map(str::to_string))
-                .collect(),
+            tags: texts(&creation, "/tags").collect(),
             print,
             note: files.is_empty().then(|| NOT_YOURS.to_string()),
             files,
+            ..Default::default()
         })
     }
 

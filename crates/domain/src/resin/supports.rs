@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::{closest_on_triangle, cross, dot, length, sub, Vec3};
-use crate::mesh::Mesh;
+use crate::mesh::{topology, Mesh};
 
 /// How supports are made. Lengths in millimetres, angles in degrees.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -59,9 +59,21 @@ pub struct SupportSettings {
     pub sides: usize,
 }
 
+/// Settings for a kind of model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportPreset {
+    /// Small, delicate models: thin tips far apart.
+    Light,
+    #[default]
+    Medium,
+    /// Big, heavy parts: thick tips close together.
+    Heavy,
+}
+
 impl Default for SupportSettings {
     fn default() -> Self {
-        Self::preset("medium").expect("medium exists")
+        Self::preset(SupportPreset::default())
     }
 }
 
@@ -78,18 +90,13 @@ const MAX_BRIDGE: f64 = 15.0;
 const LISTED: usize = 50;
 
 impl SupportSettings {
-    pub const PRESETS: &'static str = "light, medium, or heavy";
-
-    /// `light` (small, delicate models), `medium`, or `heavy` (big, heavy
-    /// parts).
-    pub fn preset(name: &str) -> Option<Self> {
-        let (tip, pillar, spacing, angle) = match name {
-            "light" => (0.3, 0.8, 2.6, 35.0),
-            "medium" => (0.4, 1.1, 2.0, 40.0),
-            "heavy" => (0.55, 1.5, 1.5, 45.0),
-            _ => return None,
+    pub fn preset(preset: SupportPreset) -> Self {
+        let (tip, pillar, spacing, angle) = match preset {
+            SupportPreset::Light => (0.3, 0.8, 2.6, 35.0),
+            SupportPreset::Medium => (0.4, 1.1, 2.0, 40.0),
+            SupportPreset::Heavy => (0.55, 1.5, 1.5, 45.0),
         };
-        Some(Self {
+        Self {
             tip_diameter: tip,
             tip_length: 2.0,
             penetration: 0.2,
@@ -105,7 +112,7 @@ impl SupportSettings {
             pad_thickness: 1.2,
             pad_margin: 2.0,
             sides: 8,
-        })
+        }
     }
 
     /// Set one value by name, as `resin_supports set` takes it. Setting
@@ -296,8 +303,6 @@ pub struct SupportStats {
     pub on_model: usize,
     /// Branches that stepped aside around the model.
     pub detours: usize,
-    /// Heads left out because their branch found no way down and nothing to stand on.
-    pub stranded: usize,
     /// Branches that touch the model on their way down (stand on what is below, or reach the pad) because no clear way was found.
     pub forced: usize,
     /// Triangles of the support mesh.
@@ -306,8 +311,6 @@ pub struct SupportStats {
     pub dropped_at: Vec<Vec3>,
     /// Where branches stand on the model, plate mm, at most 50.
     pub on_model_at: Vec<Vec3>,
-    /// Where stranded branches were, plate mm, at most 50.
-    pub stranded_at: Vec<Vec3>,
 }
 
 fn note(list: &mut Vec<Vec3>, p: Vec3) {
@@ -322,12 +325,14 @@ fn note(list: &mut Vec<Vec3>, p: Vec3) {
 /// flatter than `angle` degrees from horizontal gets points `spacing`
 /// apart; steeper faces, up to 75 degrees, get them up to three times
 /// further apart. A point is never closer to an earlier one than its own
-/// spacing (a quarter of it for `must` points).
+/// spacing (a quarter of it for `must` points). Once `stop` says so it
+/// returns with the points it has.
 pub fn support_points(
     index: &ModelIndex<'_>,
     must: &[SupportPoint],
     spacing: f64,
     angle: f64,
+    stop: &dyn Fn() -> bool,
 ) -> Vec<SupportPoint> {
     let mesh = index.mesh;
     let flat_cos = angle.clamp(0.0, STEEP).to_radians().cos();
@@ -339,8 +344,9 @@ pub fn support_points(
         rng ^= rng << 17;
         (rng >> 11) as f64 / (1u64 << 53) as f64
     };
-    // Each overhanging triangle and the spacing its slope asks for.
-    let mut overhang: HashMap<u32, f64> = HashMap::new();
+    // Each overhanging triangle and the spacing its slope asks for, in the
+    // mesh's order: the points drawn below must be the same every run.
+    let mut overhang: Vec<(u32, f64)> = Vec::new();
     for t in 0..mesh.triangles.len() {
         let p = mesh.corners(t);
         let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
@@ -358,7 +364,7 @@ pub fn support_points(
         } else {
             (flat_cos - down) / (flat_cos - steep_cos)
         };
-        overhang.insert(t as u32, spacing * (1.0 + 2.0 * k));
+        overhang.push((t as u32, spacing * (1.0 + 2.0 * k)));
     }
     let normal_of = |t: usize| {
         let p = mesh.corners(t);
@@ -367,27 +373,18 @@ pub fn support_points(
         n.map(|c| c / l)
     };
     // Outlines: edges of overhanging triangles not shared with another one.
-    let mut edges: HashMap<(u32, u32), (u32, u8)> = HashMap::new();
-    for &t in overhang.keys() {
-        let tri = mesh.triangles[t as usize];
-        for k in 0..3 {
-            let (a, b) = (tri[k], tri[(k + 1) % 3]);
-            let e = edges.entry((a.min(b), a.max(b))).or_insert((t, 0));
-            e.1 += 1;
-        }
-    }
     let mut outline = Vec::new();
-    for ((a, b), (t, uses)) in &edges {
-        if *uses != 1 {
-            continue;
-        }
-        let sp = overhang[t];
+    for (a, b, t) in topology::outline(&mesh.triangles, overhang.iter().map(|o| o.0)) {
+        let at = overhang
+            .binary_search_by_key(&t, |o| o.0)
+            .expect("an outline edge is an overhanging triangle's");
+        let sp = overhang[at].1;
         let (pa, pb) = (
-            mesh.vertices[*a as usize].map(f64::from),
-            mesh.vertices[*b as usize].map(f64::from),
+            mesh.vertices[a as usize].map(f64::from),
+            mesh.vertices[b as usize].map(f64::from),
         );
         let c = {
-            let q = mesh.corners(*t as usize);
+            let q = mesh.corners(t as usize);
             [0, 1, 2].map(|i| (q[0][i] + q[1][i] + q[2][i]) / 3.0)
         };
         let len = length(sub(pb, pa));
@@ -406,7 +403,7 @@ pub fn support_points(
             outline.push((
                 SupportPoint {
                     at,
-                    normal: normal_of(*t as usize),
+                    normal: normal_of(t as usize),
                     kind: PointKind::Overhang,
                 },
                 sp,
@@ -416,7 +413,7 @@ pub fn support_points(
     // Inside: about four candidates per spacing square, so greedy picking
     // spreads them evenly.
     let mut inner = Vec::new();
-    for (&t, &sp) in &overhang {
+    for &(t, sp) in &overhang {
         let p = mesh.corners(t as usize);
         let area = length(cross(sub(p[1], p[0]), sub(p[2], p[0]))) / 2.0;
         let expected = area * 4.0 / (sp * sp);
@@ -470,6 +467,9 @@ pub fn support_points(
     };
     let musts = must.iter().map(|p| (*p, spacing * 0.25));
     for (p, d) in musts.chain(outline).chain(inner) {
+        if stop() {
+            break;
+        }
         if near(&grid, &taken, p.at, d) || !open(&p) {
             continue;
         }
@@ -1094,11 +1094,13 @@ fn head_directions(along: Vec3) -> Vec<Vec3> {
 
 /// Supports for the model `index` covers (in plate coordinates, already
 /// lifted above the pad) at `points`. Returns the support mesh and what was
-/// made.
+/// made; once `stop` says so, only what it has by then, which is no use to
+/// print.
 pub fn build_supports(
     index: &ModelIndex<'_>,
     points: &[SupportPoint],
     s: &SupportSettings,
+    stop: &dyn Fn() -> bool,
 ) -> (Mesh, SupportStats) {
     let mut b = Builder {
         mesh: Mesh::default(),
@@ -1125,6 +1127,9 @@ pub fn build_supports(
     let mut open: Vec<Node> = Vec::new();
     let mut feet: Vec<[f64; 2]> = Vec::new();
     for p in points {
+        if stop() {
+            break;
+        }
         // Along the normal, leaning at most 45 degrees from straight down.
         let mut along = p.normal;
         let h = (along[0] * along[0] + along[1] * along[1]).sqrt();
@@ -1197,7 +1202,7 @@ pub fn build_supports(
         });
     }
     // The tree, highest node first.
-    while !open.is_empty() {
+    while !open.is_empty() && !stop() {
         let hi = (0..open.len())
             .max_by(|&i, &j| open[i].at[2].total_cmp(&open[j].at[2]))
             .expect("not empty");
@@ -1461,11 +1466,11 @@ mod tests {
         // A 20 x 20 x 2 plate 15 mm up.
         let model = Mesh::cuboid([0.0, 0.0, 15.0], [20.0, 20.0, 17.0]);
         let index = ModelIndex::new(&model);
-        let s = SupportSettings::preset("medium").unwrap();
-        let points = support_points(&index, &[], s.spacing, s.overhang_angle);
+        let s = SupportSettings::default();
+        let points = support_points(&index, &[], s.spacing, s.overhang_angle, &|| false);
         assert!(points.len() > 50, "{}", points.len());
         assert!(points.iter().all(|p| (p.at[2] - 15.0).abs() < 1e-6));
-        let (mesh, stats) = build_supports(&index, &points, &s);
+        let (mesh, stats) = build_supports(&index, &points, &s, &|| false);
         assert_eq!(stats.dropped, 0);
         assert_eq!(stats.points, points.len(), "{stats:?}");
         assert!(
@@ -1550,12 +1555,13 @@ mod tests {
         let mut model = Mesh::cuboid([0.0, 0.0, 20.0], [10.0, 10.0, 22.0]);
         model.append(&Mesh::cuboid([-25.0, -25.0, 8.0], [35.0, 35.0, 10.0]));
         let index = ModelIndex::new(&model);
-        let s = SupportSettings::preset("medium").unwrap();
-        let roof: Vec<SupportPoint> = support_points(&index, &[], s.spacing, s.overhang_angle)
-            .into_iter()
-            .filter(|p| p.at[2] > 15.0)
-            .collect();
-        let (_, stats) = build_supports(&index, &roof, &s);
+        let s = SupportSettings::default();
+        let roof: Vec<SupportPoint> =
+            support_points(&index, &[], s.spacing, s.overhang_angle, &|| false)
+                .into_iter()
+                .filter(|p| p.at[2] > 15.0)
+                .collect();
+        let (_, stats) = build_supports(&index, &roof, &s, &|| false);
         assert!(
             stats.on_model > 0,
             "the roof stands on the shelf: {stats:?}"
@@ -1570,7 +1576,7 @@ mod tests {
         let mut model = Mesh::cuboid([0.0, 0.0, 10.0], [20.0, 20.0, 20.0]);
         model.append(&Mesh::cuboid([5.0, 5.0, 14.0], [15.0, 15.0, 18.0]));
         let index = ModelIndex::new(&model);
-        let pts = support_points(&index, &[], 2.0, 40.0);
+        let pts = support_points(&index, &[], 2.0, 40.0, &|| false);
         assert!(
             pts.iter().all(|p| p.at[2] < 10.5),
             "{:?}",
@@ -1597,7 +1603,7 @@ mod tests {
             [1, 3, 4],
         ];
         let index = ModelIndex::new(&m);
-        let pts = support_points(&index, &[], 2.0, 40.0);
+        let pts = support_points(&index, &[], 2.0, 40.0, &|| false);
         assert!(pts.len() > 8, "{}", pts.len());
     }
 
@@ -1622,7 +1628,7 @@ mod tests {
 
     #[test]
     fn settings_are_checked() {
-        let mut s = SupportSettings::preset("light").unwrap();
+        let mut s = SupportSettings::preset(SupportPreset::Light);
         s.set("tip_diameter", "0.35").unwrap();
         assert_eq!(s.tip_diameter, 0.35);
         assert!(s.set("tip_diameter", "-1").is_err());
@@ -1634,6 +1640,5 @@ mod tests {
         let mut t = s.clone();
         t.set("pillar_diameter", "1.6").unwrap();
         assert!((t.max_diameter - 3.2).abs() < 1e-9);
-        assert!(SupportSettings::preset("huge").is_none());
     }
 }

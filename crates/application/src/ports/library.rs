@@ -107,6 +107,10 @@ impl PrintDetails {
 pub struct RemoteModel {
     #[serde(flatten)]
     pub summary: RemoteSummary,
+    /// Whether its license allows publishing changed versions of it; left out
+    /// when the provider does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remixes: Option<bool>,
     /// What its author says about it, shortened.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,

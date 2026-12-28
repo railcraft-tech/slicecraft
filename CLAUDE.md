@@ -15,7 +15,7 @@ Dependencies point inward: `cli` → adapters → `application` → `domain`. Pu
 
 - Never hold a whole resin layer as a bitmap. Layers move as runs through `domain::resin::RunSink`.
 - Large outputs (slice files, meshes, projects) are streamed by the command straight to disk; the command returns a report. Only small files (PNG, JSON) travel as `Artifact`s.
-- Meshes are `f32` vertices and `u32` indices. Do not widen them to `f64` storage.
+- Meshes are `f32` vertices and `u32` indices. Do not widen them to `f64` storage. Only data derived from a mesh for one run (the paint cache) may be `f64`.
 - New per-layer work goes inside the pipeline workers (`application::resin::pipeline`), not on the producer or writer thread.
 
 ## CLI and MCP arguments

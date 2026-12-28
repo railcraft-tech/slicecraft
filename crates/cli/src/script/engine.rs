@@ -2,7 +2,7 @@
 
 use std::path::{Component, Path};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rhai::module_resolvers::FileModuleResolver;
 use rhai::{Dynamic, Engine, EvalAltResult, ModuleResolver, Position, Shared};
@@ -71,12 +71,8 @@ pub fn build(session: &Rc<Session>, limits: &Limits, imports: &Path) -> Engine {
         .set_module_resolver(ProjectModules(FileModuleResolver::new_with_path(imports)))
         .disable_symbol("eval")
         .set_default_tag(Dynamic::from(Rc::clone(session)));
-    let deadline = Instant::now().checked_add(limits.timeout);
-    engine.on_progress(move |_| {
-        deadline
-            .is_some_and(|deadline| Instant::now() > deadline)
-            .then(|| Dynamic::from("timed out"))
-    });
+    let task = session.task.clone();
+    engine.on_progress(move |_| task.stopped().map(Dynamic::from));
     let printer = Rc::clone(session);
     engine.on_print(move |text| printer.print(text));
     let printer = Rc::clone(session);

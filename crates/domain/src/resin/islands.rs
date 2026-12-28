@@ -5,6 +5,7 @@
 //! diagonally counts) with union-find, so no layer bitmap is built.
 
 use super::RunSink;
+use crate::sets::DisjointSets;
 
 /// Lit pixels `x0..x1` of row `y`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,17 +67,9 @@ fn row_starts(runs: &[Run]) -> Vec<(u32, usize, usize)> {
     rows
 }
 
-fn find(parent: &mut [u32], mut x: u32) -> u32 {
-    while parent[x as usize] != x {
-        parent[x as usize] = parent[parent[x as usize] as usize];
-        x = parent[x as usize];
-    }
-    x
-}
-
 /// The regions of a layer: a region number per run, and each region.
 pub fn regions(runs: &[Run]) -> (Vec<u32>, Vec<Region>) {
-    let mut parent: Vec<u32> = (0..runs.len() as u32).collect();
+    let mut sets = DisjointSets::new(runs.len());
     let rows = row_starts(runs);
     for pair in rows.windows(2) {
         let (ya, a0, a1) = pair[0];
@@ -89,10 +82,7 @@ pub fn regions(runs: &[Run]) -> (Vec<u32>, Vec<Region>) {
         while i < a1 && j < b1 {
             let (a, b) = (runs[i], runs[j]);
             if a.x0 <= b.x1 && b.x0 <= a.x1 {
-                let (ra, rb) = (find(&mut parent, i as u32), find(&mut parent, j as u32));
-                if ra != rb {
-                    parent[ra as usize] = rb;
-                }
+                sets.join(i as u32, j as u32);
             }
             if a.x1 < b.x1 {
                 i += 1;
@@ -106,7 +96,7 @@ pub fn regions(runs: &[Run]) -> (Vec<u32>, Vec<Region>) {
     let mut sums: Vec<(f64, f64, u32)> = Vec::new();
     let mut labels = Vec::with_capacity(runs.len());
     for (k, r) in runs.iter().enumerate() {
-        let root = find(&mut parent, k as u32) as usize;
+        let root = sets.find(k as u32) as usize;
         if number[root] == u32::MAX {
             number[root] = out.len() as u32;
             out.push(Region {

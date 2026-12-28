@@ -334,3 +334,74 @@ fn an_instanced_mesh_is_copied_and_a_single_one_moved() {
     assert_eq!(objects[0].parts[1].mesh.vertices[1], [2.0, 0.0, 0.0]);
     assert_eq!(package.ids[1].parts, vec![1]);
 }
+
+/// A model whose build item is moved by `transform`, in `unit`.
+fn moved(unit: &str, x: &str, transform: &str) -> String {
+    format!(
+        r#"<model unit="{unit}" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="{x}" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources><build><item objectid="1" transform="{transform}"/></build></model>"#
+    )
+}
+
+#[test]
+fn a_place_that_is_not_a_number_is_refused() {
+    let read_err = |xml: String| {
+        let err = read(Cursor::new(package_of(&xml))).unwrap_err();
+        format!("{err:#}")
+    };
+    for number in ["NaN", "inf", "1e300"] {
+        let transform = format!("1 0 0 0 1 0 0 0 1 {number} 0 0");
+        let e = read_err(moved("millimeter", "1", &transform));
+        assert!(e.contains("bad transform"), "{number}: {e}");
+    }
+    // Finite as written, not once the unit is applied.
+    let e = read_err(moved("meter", "3e38", "1 0 0 0 1 0 0 0 1 0 0 0"));
+    assert!(e.contains("not a number"), "{e}");
+}
+
+#[test]
+fn components_that_multiply_are_refused() {
+    // Ten of ten of ten ...: a few kB that would be 10^9 parts.
+    let mut objects = String::from(
+        r#"<object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object>"#,
+    );
+    for id in 2..=10 {
+        let component = format!(r#"<component objectid="{}"/>"#, id - 1);
+        objects += &format!(
+            r#"<object id="{id}"><components>{}</components></object>"#,
+            component.repeat(10)
+        );
+    }
+    // One item of all of it, and eleven of a thousand parts each.
+    for build in [
+        r#"<item objectid="10"/>"#.to_string(),
+        r#"<item objectid="4"/>"#.repeat(11),
+    ] {
+        let model = format!(
+            r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>{objects}</resources><build>{build}</build></model>"#
+        );
+        let err = read(Cursor::new(package_of(&model))).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("more than 10000 parts"),
+            "{err:#}"
+        );
+    }
+}
+
+#[test]
+fn an_attachments_declared_size_reserves_nothing() {
+    let mut bytes = Cursor::new(Vec::new());
+    write(&sample(), Layout::Single, &mut bytes).unwrap();
+    let mut bytes = bytes.into_inner();
+    // The central directory says the attachment unpacks to 4 GB.
+    let name = b"Metadata/notes.txt";
+    let at = (0..bytes.len() - name.len())
+        .rev()
+        .find(|&i| &bytes[i..i + name.len()] == name)
+        .unwrap();
+    bytes[at - 46 + 24..at - 46 + 28].copy_from_slice(&0xFFFF_FFFE_u32.to_le_bytes());
+    // Read or refused, but without asking for the 4 GB first.
+    match read(Cursor::new(bytes)) {
+        Ok(back) => assert_eq!(back.attachment("Metadata/notes.txt"), Some(&b"hello"[..])),
+        Err(e) => assert!(format!("{e:#}").contains("notes.txt"), "{e:#}"),
+    }
+}

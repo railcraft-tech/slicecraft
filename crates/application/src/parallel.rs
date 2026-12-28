@@ -1,8 +1,9 @@
-//! An ordered, bounded, parallel map for the big 3MF entries.
+//! An ordered, bounded, parallel map for work that comes as a stream: the big
+//! 3MF entries, the layers of G-code.
 //!
 //! The calling thread produces jobs in order and consumes their results in
 //! the same order; workers do the work in between. At most three jobs per
-//! worker exist at once, so memory stays flat however big the entry is.
+//! worker exist at once, so memory stays flat however long the stream is.
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, Receiver};
@@ -11,19 +12,14 @@ use std::sync::Mutex;
 use anyhow::{anyhow, Result};
 
 /// The workers to use: one per core.
-pub(crate) fn threads() -> usize {
+pub fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
 /// Run `work` over the jobs `next` hands out, on `threads` workers, and give
 /// the results to `consume` in job order. `next` and `consume` run on the
 /// calling thread. The first error, in job order, stops everything.
-pub(crate) fn ordered<I, O, N, F, C>(
-    threads: usize,
-    mut next: N,
-    work: F,
-    mut consume: C,
-) -> Result<()>
+pub fn ordered<I, O, N, F, C>(threads: usize, mut next: N, work: F, mut consume: C) -> Result<()>
 where
     I: Send,
     O: Send,

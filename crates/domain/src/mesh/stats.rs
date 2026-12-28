@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 
+use super::topology::shells;
 use super::Mesh;
 use crate::geometry::{cross, length, sub, Bounds};
 
@@ -100,33 +101,8 @@ fn topology(mesh: &Mesh) -> Topology {
         }
         i = j;
     }
-    out.shells = shells(mesh);
+    out.shells = shells(&mesh.triangles, mesh.vertices.len()).1;
     out
-}
-
-fn shells(mesh: &Mesh) -> usize {
-    let mut parent: Vec<u32> = (0..mesh.vertices.len() as u32).collect();
-    fn find(parent: &mut [u32], mut x: u32) -> u32 {
-        while parent[x as usize] != x {
-            parent[x as usize] = parent[parent[x as usize] as usize];
-            x = parent[x as usize];
-        }
-        x
-    }
-    let mut used = vec![false; mesh.vertices.len()];
-    for tri in &mesh.triangles {
-        for &v in tri {
-            used[v as usize] = true;
-        }
-        let a = find(&mut parent, tri[0]);
-        for &v in &tri[1..] {
-            let b = find(&mut parent, v);
-            parent[b as usize] = a;
-        }
-    }
-    (0..mesh.vertices.len() as u32)
-        .filter(|&v| used[v as usize] && find(&mut parent, v) == v)
-        .count()
 }
 
 #[cfg(test)]

@@ -1,11 +1,11 @@
-//! Mesh files by extension: the [`MeshFiles`] port.
+//! Mesh files by extension, and writing any file beside its place first.
 
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{bail, Context, Result};
-use slicecraft_application::ports::MeshFiles;
 use slicecraft_domain::scene::{Object, Scene};
 
 use crate::stl;
@@ -94,26 +94,17 @@ pub fn write_package_with(
     compression: Compression,
 ) -> Result<()> {
     let format = MeshFormat::of_path(path)?;
-    create_parent(path)?;
-    let temp = temp_beside(path);
-    let result = (|| {
-        let file =
-            File::create(&temp).with_context(|| format!("cannot write {}", path.display()))?;
-        match format {
-            MeshFormat::Stl => stl::write(&package.scene.world_mesh(), file),
-            MeshFormat::ThreeMf => threemf::write_with(
-                package,
-                layout,
-                BufWriter::with_capacity(1 << 20, file),
-                compression,
-            ),
-        }?;
-        std::fs::rename(&temp, path).with_context(|| format!("cannot write {}", path.display()))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
+    let (pending, file) = Pending::create(path)?;
+    match format {
+        MeshFormat::Stl => stl::write(&package.scene.world_mesh(), file),
+        MeshFormat::ThreeMf => threemf::write_with(
+            package,
+            layout,
+            BufWriter::with_capacity(1 << 20, file),
+            compression,
+        ),
+    }?;
+    pending.commit()
 }
 
 /// A project 3MF written with [`threemf::write_reusing`], beside `path` and
@@ -124,23 +115,14 @@ pub fn write_reusing(
     compression: Compression,
     reuse: &threemf::Reuse,
 ) -> Result<()> {
-    create_parent(path)?;
-    let temp = temp_beside(path);
-    let result = (|| {
-        let file =
-            File::create(&temp).with_context(|| format!("cannot write {}", path.display()))?;
-        threemf::write_reusing(
-            package,
-            BufWriter::with_capacity(1 << 20, file),
-            compression,
-            reuse,
-        )?;
-        std::fs::rename(&temp, path).with_context(|| format!("cannot write {}", path.display()))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
+    let (pending, file) = Pending::create(path)?;
+    threemf::write_reusing(
+        package,
+        BufWriter::with_capacity(1 << 20, file),
+        compression,
+        reuse,
+    )?;
+    pending.commit()
 }
 
 /// A binary STL copied from `input` to `output` through `t` without
@@ -152,25 +134,57 @@ pub fn transform_stl(
     t: &slicecraft_domain::geometry::Transform,
 ) -> Result<usize> {
     let source = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
-    create_parent(output)?;
-    let temp = temp_beside(output);
-    let result = (|| {
+    let (pending, file) = Pending::create(output)?;
+    let n =
+        stl::transform_copy(source, file, t).with_context(|| format!("in {}", input.display()))?;
+    pending.commit()?;
+    Ok(n)
+}
+
+/// A file being written beside its place, so a write that fails or stops
+/// half-way leaves an earlier file of that name as it was. [`Self::commit`]
+/// renames it into place; dropped without that, it is removed.
+#[must_use = "the file only takes its name on commit"]
+pub struct Pending {
+    path: PathBuf,
+    temp: PathBuf,
+    done: bool,
+}
+
+impl Pending {
+    /// Make the folder when it is missing, and the empty file to write.
+    pub fn create(path: &Path) -> Result<(Self, File)> {
+        create_parent(path)?;
+        let temp = temp_beside(path);
         let file =
-            File::create(&temp).with_context(|| format!("cannot write {}", output.display()))?;
-        let n = stl::transform_copy(source, file, t)
-            .with_context(|| format!("in {}", input.display()))?;
-        std::fs::rename(&temp, output)
-            .with_context(|| format!("cannot write {}", output.display()))?;
-        Ok(n)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
+            File::create(&temp).with_context(|| format!("cannot write {}", path.display()))?;
+        let pending = Self {
+            path: path.to_path_buf(),
+            temp,
+            done: false,
+        };
+        Ok((pending, file))
     }
-    result
+
+    /// Give the finished file its name. Whatever wrote it must have flushed.
+    pub fn commit(mut self) -> Result<()> {
+        std::fs::rename(&self.temp, &self.path)
+            .with_context(|| format!("cannot write {}", self.path.display()))?;
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
 }
 
 /// Make the folder `path` goes in, when it is missing.
-pub fn create_parent(path: &Path) -> Result<()> {
+fn create_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("cannot make {}", parent.display()))?;
@@ -179,26 +193,15 @@ pub fn create_parent(path: &Path) -> Result<()> {
 }
 
 /// A temporary name in the same directory, so the rename stays on one disk.
-pub fn temp_beside(path: &Path) -> std::path::PathBuf {
+/// Unique in this process: an MCP server may write one file twice at once.
+fn temp_beside(path: &Path) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
     let name = path
         .file_name()
         .map_or_else(|| "out".into(), |n| n.to_string_lossy().into_owned());
-    path.with_file_name(format!(".{name}.slicecraft-{}.tmp", std::process::id()))
-}
-
-/// STL and 3MF on disk.
-pub struct MeshFileStore;
-
-impl MeshFiles for MeshFileStore {
-    fn read(&self, path: &Path) -> Result<Scene> {
-        Ok(read_package(path)?.scene)
-    }
-
-    fn write(&self, scene: &Scene, path: &Path) -> Result<()> {
-        let package = Package {
-            scene: scene.clone(),
-            ..Package::default()
-        };
-        write_package(&package, Layout::Single, path)
-    }
+    path.with_file_name(format!(
+        ".{name}.slicecraft-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
 }

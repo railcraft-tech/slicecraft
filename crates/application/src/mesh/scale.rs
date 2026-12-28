@@ -12,7 +12,6 @@ use slicecraft_domain::scene::{Change, Outline, PartKind};
 
 use crate::fdm::edit::Target;
 use crate::fdm::{placements, Keepout};
-use crate::resin::supports::SUPPORTS;
 
 /// What `mesh_size` reports.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -281,16 +280,18 @@ fn measured(outline: &Outline, t: &Target) -> Bounds {
 
 /// Work out the changes `request` makes to `outline`.
 pub fn plan_scale(outline: &Outline, request: &ScaleRequest) -> Result<ScalePlan> {
-    let supports = outline.objects.iter().position(|o| o.name == SUPPORTS);
+    let supports = outline.objects.iter().position(|o| o.supports);
     let mut warnings = Vec::new();
     if let Some(s) = supports {
         if request.targets.is_empty() || request.targets.iter().any(|t| t.object == s) {
             bail!(
-                "the model has supports from resin_supports ([{s}] {SUPPORTS}); they would scale too, tips, branches, and pad. Scale the model's objects (target) and run resin_supports again"
+                "the model has supports from resin_supports ([{s}] {}); they would scale too, tips, branches, and pad. Scale the model's objects (target) and run resin_supports again",
+                outline.objects[s].name
             );
         }
         warnings.push(format!(
-            "the supports ([{s}] {SUPPORTS}) were not scaled and no longer fit: run resin_supports again"
+            "the supports ([{s}] {}) were not scaled and no longer fit: run resin_supports again",
+            outline.objects[s].name
         ));
     }
     for t in &request.targets {
@@ -607,9 +608,15 @@ mod tests {
     fn refusals_name_what_is_wrong() {
         let mut scene = scene();
         scene.objects.push(Object::from_mesh(
-            SUPPORTS,
+            "Supports",
             Mesh::cuboid([0.0; 3], [1.0; 3]),
         ));
+        // An object the user called Supports is one like any other.
+        let whole = request(Resize::Factors([2.0; 3]), vec![]);
+        assert!(plan_scale(&scene.outline(), &whole).is_ok());
+        let (key, value) = slicecraft_domain::scene::SUPPORTS_MARK;
+        let made = scene.objects.last_mut().unwrap();
+        made.settings.push((key.into(), value.into()));
         let outline = scene.outline();
         let err = plan_scale(&outline, &request(Resize::Factors([2.0; 3]), vec![]))
             .unwrap_err()

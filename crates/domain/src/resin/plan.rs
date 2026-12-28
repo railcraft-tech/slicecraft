@@ -72,8 +72,8 @@ pub fn exposure(s: &ResinSettings, i: u32) -> f64 {
     }
     let t = i - s.bottom_layers;
     if t < s.transition_layers {
-        let step = (s.bottom_exposure - s.exposure) / f64::from(s.transition_layers + 1);
-        return round_ms(s.bottom_exposure - step * f64::from(t + 1));
+        let step = (s.bottom_exposure - s.exposure) / (f64::from(s.transition_layers) + 1.0);
+        return round_ms(s.bottom_exposure - step * (f64::from(t) + 1.0));
     }
     s.exposure
 }
@@ -98,10 +98,13 @@ fn layer_seconds(s: &ResinSettings, l: &LayerPlan, tilt: Option<f64>) -> f64 {
         total - retract2,
         pick(s.bottom_retract_speed, s.retract_speed),
     ) + move_s(retract2, pick(s.bottom_retract_speed2, s.retract_speed2));
-    let rests = pick(s.bottom_wait_before_cure, s.wait_before_cure)
-        + pick(s.bottom_wait_after_cure, s.wait_after_cure)
-        + pick(s.bottom_wait_after_lift, s.wait_after_lift)
-        + pick(s.bottom_light_off_delay, s.light_off_delay);
+    let rests = if s.uses_waits() {
+        pick(s.bottom_wait_before_cure, s.wait_before_cure)
+            + pick(s.bottom_wait_after_cure, s.wait_after_cure)
+            + pick(s.bottom_wait_after_lift, s.wait_after_lift)
+    } else {
+        pick(s.bottom_light_off_delay, s.light_off_delay)
+    };
     tilt.unwrap_or(up + down) + rests + l.exposure
 }
 

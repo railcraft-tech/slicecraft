@@ -14,7 +14,7 @@ use super::helpers::session;
 use super::{convert, reference, runtime, Session};
 
 pub fn register(registrar: &mut Registrar) {
-    let mut generator = schemars::SchemaGenerator::default();
+    let mut generator = crate::commands::results_schema();
     for tool in script_tools() {
         let comments = vec![reference::tool_comments(tool, &mut generator)];
         let returns = tool.returns.rhai_type(&mut generator);
@@ -61,17 +61,15 @@ fn call(
         object.insert("format".into(), "json".into());
     }
     object.insert("cwd".into(), session.cwd().display().to_string().into());
-    let files = Files::with_memory(&session.memory).with_progress(session.progress.clone());
+    let files = Files::with_memory(&session.memory).for_task(session.task.clone());
     let outcome = (tool.run)(&Value::Object(object), &files);
     let calls = session.calls.get() + 1;
     session.calls.set(calls);
-    if let Some(progress) = &session.progress {
-        progress(&format!(
-            "call {calls}: {} {}",
-            tool.name,
-            if outcome.code == 0 { "done" } else { "failed" }
-        ));
-    }
+    session.task.stage(&format!(
+        "call {calls}: {} {}",
+        tool.name,
+        if outcome.code == 0 { "done" } else { "failed" }
+    ));
     if outcome.code != 0 {
         return Err(tool_error(tool, &outcome, position));
     }
@@ -80,7 +78,11 @@ fn call(
     }
     // Warnings live in the data a script gets; the log shows them too, as
     // the CLI and MCP reports do.
-    if let Product::Data { value, .. } = &outcome.product {
+    let data = match &outcome.product {
+        Product::Pictured { data, .. } => data.as_ref(),
+        product => product,
+    };
+    if let Product::Data { value, .. } = data {
         for w in value["warnings"]
             .as_array()
             .into_iter()

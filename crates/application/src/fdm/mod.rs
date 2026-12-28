@@ -1,9 +1,14 @@
 //! FDM project use cases: arrange objects on the bed, put objects and parts
 //! on filament slots, paint triangles, and add a thumbnail to G-code.
 
+pub mod changes;
 pub mod check;
 pub mod edit;
+pub mod islands;
+pub mod layer;
+pub mod ops;
 pub mod paint;
+pub mod presets;
 pub mod settings;
 pub mod spec;
 
@@ -128,6 +133,7 @@ fn center_group(bed: [f64; 2], keepouts: &[Keepout], placed: &[Keepout]) -> [f64
     }
 }
 
+/// Whether two bed rectangles share any area.
 fn overlaps(a: &Keepout, b: &Keepout) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
@@ -432,45 +438,6 @@ pub fn part_pictures_as(scene: &Scene, filaments: &[Filament], show: Show) -> Ve
     out
 }
 
-/// A colour per triangle of every solid part, as `(object, part, colours)`:
-/// the slot covering most of a painted triangle, else the part's slot.
-pub fn part_colors(scene: &Scene, filaments: &[Filament]) -> Vec<(usize, usize, Vec<[u8; 3]>)> {
-    let mut out = Vec::new();
-    for (i, o) in scene.objects.iter().enumerate() {
-        for (k, part) in o.parts.iter().enumerate() {
-            if !part.kind.is_solid() {
-                continue;
-            }
-            let base = o.part_slot(k);
-            let mut colors = vec![slot_color(filaments, base); part.mesh.triangles.len()];
-            for (t, code) in part.paint.iter() {
-                if let (Some(c), Ok(tree)) = (colors.get_mut(*t as usize), PaintTree::decode(code))
-                {
-                    let s = tree.dominant();
-                    *c = slot_color(filaments, if s == 0 { base } else { s });
-                }
-            }
-            out.push((i, k, colors));
-        }
-    }
-    out
-}
-
-/// The plate as one mesh with a colour per triangle: paint, then the part's
-/// filament, then the object's.
-pub fn colored_mesh(scene: &Scene, filaments: &[Filament]) -> (Mesh, Vec<[u8; 3]>) {
-    let mut mesh = Mesh::default();
-    let mut colors = Vec::new();
-    for (i, k, c) in part_colors(scene, filaments) {
-        let o = &scene.objects[i];
-        let mut m = Mesh::clone(&o.parts[k].mesh);
-        m.transform(&o.parts[k].transform.then(&o.transform));
-        mesh.append(&m);
-        colors.extend(c);
-    }
-    (mesh, colors)
-}
-
 /// Copy G-code from `input` to `out` with one PNG thumbnail block after the
 /// header block, replacing any thumbnail blocks. The Centauri Carbon shows
 /// the last PNG block and looks for the slicer name in the first 30 lines,
@@ -583,8 +550,10 @@ mod tests {
         assert_eq!(s.objects[1].filament, Some(3));
         assert!(assign(&mut s, "c1=5", 4).is_err());
         assert!(assign(&mut s, "nope=1", 4).is_err());
-        let (mesh, colors) = colored_mesh(&s, &[]);
-        assert_eq!(mesh.triangles.len(), colors.len());
+        for p in part_pictures(&s, &[]) {
+            let mesh = &s.objects[p.object].parts[p.part].mesh;
+            assert_eq!(mesh.triangles.len(), p.colors.len());
+        }
     }
 
     #[test]

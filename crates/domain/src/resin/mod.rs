@@ -87,13 +87,3 @@ impl Runs {
             .sum()
     }
 }
-
-/// Feeds the same runs to two sinks, for example an encoder and a preview.
-pub struct Tee<'a, A: RunSink, B: RunSink>(pub &'a mut A, pub &'a mut B);
-
-impl<A: RunSink, B: RunSink> RunSink for Tee<'_, A, B> {
-    fn run(&mut self, y: u32, x: u32, len: u32, value: u8) {
-        self.0.run(y, x, len, value);
-        self.1.run(y, x, len, value);
-    }
-}

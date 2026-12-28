@@ -9,8 +9,9 @@ use slicecraft_domain::resin::{
     cut_triangles, PrintPlan, Rasterizer, ResinSettings, SliceIndex, SliceJob, SliceSummary,
 };
 
-use super::pipeline::{self, Progress};
+use super::pipeline;
 use crate::ports::{PreviewRenderer, ResinFiles};
+use crate::task::Task;
 
 pub struct SliceRequest<'a> {
     /// Plate coordinates: XY centred on the LCD, bottom at Z = 0.
@@ -27,7 +28,7 @@ pub fn slice(
     request: &SliceRequest<'_>,
     files: &dyn ResinFiles,
     renderer: &dyn PreviewRenderer,
-    progress: Progress<'_>,
+    task: &Task,
 ) -> Result<SliceSummary> {
     let machine = request.machine;
     let mut settings = request.settings.clone();
@@ -84,16 +85,17 @@ pub fn slice(
     pipeline::run(
         layers.len() as u32,
         request.threads,
+        (task, "slicing layer"),
+        || (Vec::new(), Rasterizer::new(aa)),
         |i| cutter.advance(layers[i as usize].cut_z).to_vec(),
-        |i, active| {
+        |(edges, raster), i, active| {
             let layer = &layers[i as usize];
-            let mut edges = Vec::with_capacity(active.len());
-            cut_triangles(mesh, &active, layer.cut_z, &plate, &mut edges);
+            edges.clear();
+            cut_triangles(mesh, &active, layer.cut_z, &plate, edges);
             drop(active);
             let mut stats = Default::default();
-            let mut raster = Rasterizer::new(aa);
             let data = encoder.encode(i, plate.width_px, plate.height_px, &mut |sink| {
-                stats = raster.fill(&edges, plate.width_px, plate.height_px, sink);
+                stats = raster.fill(edges, plate.width_px, plate.height_px, sink);
             });
             Ok((data, stats))
         },
@@ -107,7 +109,6 @@ pub fn slice(
             }
             writer.layer(&job, layer, &data)
         },
-        progress,
     )?;
     summary.print_seconds = job.plan.duration(
         &job.settings,

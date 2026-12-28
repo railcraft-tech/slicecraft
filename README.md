@@ -40,6 +40,8 @@ slicecraft fdm edit plate.3mf -o edited.3mf --set "Lid:ironing_type=top" --type 
 slicecraft fdm settings edited.3mf -o fine.3mf --nozzle 0.2
 slicecraft fdm paint fine.3mf -o banded.3mf --object Lid --slot 3 --z 10-12 --subdivide 0.5
 slicecraft fdm slice banded.3mf -o banded.gcode
+slicecraft fdm islands banded.gcode
+slicecraft fdm layer banded.gcode 0 --show kinds
 slicecraft script run --code 'resin_slice(#{ input: "a.stl" })'
 slicecraft mcp
 ```

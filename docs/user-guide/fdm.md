@@ -22,7 +22,7 @@ slicecraft fdm project \
 
 1. `--template saved.3mf`: the print, printer, and filament settings of a project saved from the slicer, custom presets included.
 2. Else, the one input 3MF that has settings keeps them.
-3. Else, with ElegooSlicer or OrcaSlicer installed: the stock presets for `--nozzle` (0.2, 0.4, 0.6, 0.8; default 0.4) and `--process` (default: the nozzle's Standard). slicecraft flattens the presets and has the slicer itself make the project settings, so every derived setting is right.
+3. Else, with ElegooSlicer or OrcaSlicer installed: the stock presets for `--nozzle` (0.2, 0.4, 0.6, 0.8; default 0.4) and `--process` (default: the nozzle's Standard). slicecraft flattens the presets and has the slicer itself make the project settings, so every derived setting is right. The bed plate is `fdm.bed_type` in `slicecraft.yaml`, else the printer preset's default.
 4. Else no settings: open the file with the printer and filaments chosen in the slicer.
 
 `--filament MATERIAL:COLOR[:PRESET]` per slot, in order. With a template, slot i keeps the template's slot i preset and settings; only the colour and material change unless a preset is named. A material that does not match the slot's preset is a warning. With stock presets, a slot without a preset gets `Elegoo <MATERIAL> @ECC2`.
@@ -32,6 +32,15 @@ The prime tower is moved onto free bed when, where the settings put it, its esti
 ### Warnings
 
 Every report lists what to look at before slicing: objects off the bed or in the purge area or tower, floating objects (an inlay that should be a part), objects overlapping on the bed, objects with no printed part, and slots without a filament.
+
+### What the slicer's window trusts
+
+The window of ElegooSlicer and OrcaSlicer does not simply take a project's values. A project names its presets and lists the settings it changed (`different_settings_to_system`); a setting that differs but is not listed is replaced by the preset's value when the project is opened, without a message. slicecraft keeps the list: every write compares the project with the presets of the installed slicer and lists what differs, and reports print it as `changed from the presets`.
+
+`fdm info` and `fdm slice` warn when a project differs in settings it does not list, as projects made by slicecraft before this did. Two ways to repair one:
+
+- `fdm save old.3mf -o new.3mf` (any write does it) keeps the values and lists them.
+- `fdm settings old.3mf -o new.3mf --nozzle 0.4 --keep wall_loops spiral_mode` goes back to the stock presets and carries over the settings you name. Prefer this one for projects made before slicecraft took a preset's parents from its own maker: they hold values from other makers' presets (accelerations, line widths, printer limits), which `fdm info` now shows as changes.
 
 ## Change a project
 
@@ -48,8 +57,9 @@ slicecraft fdm edit enclosure.3mf -o p3.3mf --rename "0=Lid" --set "Lid:ironing_
 slicecraft fdm paint p3.3mf -o p4.3mf --object Lid --slot 3 --z 10-12 --subdivide 0.5
 ```
 
-- `fdm info` shows the key settings (nozzle, layer height, walls, infill, supports, prime tower, ironing, bed), every object and part with its slot, type, and overrides, painted triangles, and warnings. `--diff` lists the settings that differ from another project.
-- `fdm settings` keeps objects, parts, slots, types, paint, and overrides, and replaces or changes the settings. Stock presets replace every setting; `--keep enable_support support_type` carries chosen ones over. Filament presets that came inside the project but are not installed in the slicer fall back to the stock preset for their material, with a warning.
+- `fdm info` shows the key settings (nozzle, layer height, walls, infill, supports, prime tower, ironing, bed), every object and part with its slot, type, and overrides, painted triangles, every setting that differs from the presets, and warnings. `--diff` lists the settings that differ from another project.
+- `fdm settings` keeps objects, parts, slots, types, paint, and overrides, and replaces or changes the settings. Stock presets replace every setting; `--keep enable_support support_type` carries chosen ones over. Filament presets that came inside the project but are not installed in the slicer fall back to the stock preset for their material, with a warning. Purge volumes follow the filament colours, as the slicer computes them, unless the project had its own between unchanged colours.
+- `--set spiral_mode=1` is all a vase needs: the slicer itself then takes one wall, no infill, and no top layers. Turn supports and the prime tower off when the project has them on.
 - `fdm edit` targets are `OBJECT` or `OBJECT/PART` by index or name. Renames apply first; other targets may use old or new names. Removals apply last.
 - `--add OBJECT+=FILE` takes the file in the frame of the object's own source file, so an inlay exported with the body lands in place wherever the object was arranged; `--frame plate` takes plate coordinates instead. Part groups in `fdm project` do the same in one call.
 - `--set` per object or part takes process settings only; printer and filament settings (nozzle, temperatures, filament keys) are refused there and belong in `fdm settings --set`.
@@ -61,13 +71,13 @@ slicecraft fdm paint p3.3mf -o p4.3mf --object Lid --slot 3 --z 10-12 --subdivid
 ```text
 slicecraft mesh size enclosure.3mf
 slicecraft mesh scale enclosure.3mf -o big.3mf --target Lid --height 25
-slicecraft mesh scale enclosure.3mf -o half.3mf --scale 50% --arrange true
+slicecraft mesh scale enclosure.3mf -o half.3mf --scale 50% --arrange
 slicecraft mesh scale enclosure.3mf -o logo.3mf --target "Lid/1" --scale 120%
 ```
 
 - `mesh size` lists the plate's size, each object's size and the scale its transform holds (what the slicer shows as Scale), and each part's size and type. It reads only vertices.
 - `mesh scale` scales through transforms: objects through their placement, which the slicer shows as their scale, parts through their own matrix. Meshes and paint stay as they are. An object keeps its footprint's middle and stays on the bed; a part grows about its centre (`--pivot bottom` or `center` changes that), and an object that stood on the bed is put back on it.
-- Without `--target` the whole plate scales as one group, and objects move apart or together with it; `--arrange true` arranges them afterwards. With several targets each is scaled alone; `--together true` scales them as a group.
+- Without `--target` the whole plate scales as one group, and objects move apart or together with it; `--arrange` arranges them afterwards. With several targets each is scaled alone; `--together` scales them as a group.
 - The report lists each target's size before and after, the plate warnings, and a prime tower that had to move.
 - A project whose meshes are in one object file each, numbered as slicecraft and the slicers usually save them, is written without reading its triangles: the meshes are copied as they are, so scaling a 46 MB figure takes about half a second. Plate pictures are then left out until the slicer saves the project. Other files (a CAD 3MF with every mesh in one model, instanced objects) are read and written in full.
 
@@ -131,6 +141,33 @@ slicecraft fdm slice enclosure.3mf -o enclosure.gcode
 ```
 
 Checks the plate first: an object off the bed, or nothing printed, is refused with the objects named, before the slicer runs. Then it runs the installed slicer headless (`SLICECRAFT_SLICER` names the binary if it is not `elegoo-slicer` or `orca-slicer` on `PATH`), adds the thumbnail the printer shows (144 x 144 on the Centauri Carbon 2; a printer from `slicecraft.yaml` names its own), and reports print time, layers, filament per slot in grams and metres, filament changes, and the slicer's warnings (floating regions, for example). A refused plate gives the slicer's reason.
+
+It slices the project's own values. The slicer's window gives the same print only when the project lists its changes (see [above](#what-the-slicers-window-trusts)); a warning says when it does not.
+
+## Look at a layer
+
+```text
+slicecraft fdm layer enclosure.gcode 0                       # the first layer
+slicecraft fdm layer enclosure.gcode -1 --show kinds         # the last, coloured by walls, infill, supports
+slicecraft fdm layer enclosure.gcode --z 12.4 --show pieces  # the one printed at 12.4 mm
+slicecraft fdm layer enclosure.gcode 5 --origin 115,130 --mm-per-px 0.02 --grid 2
+```
+
+Writes a picture from above, `enclosure-layer-0.png` unless `-o` names it, with every line as wide as it is printed. It is framed on the print; `--origin` (the top-left corner, plate mm) and `--mm-per-px` look closer or elsewhere, for example at the prime tower.
+
+The report lists the lines by kind and slot (length, width, grams; what a filament change purges is in no line, so the layers add up to less than the slicer's total), the moves without filament, and the separate pieces the print is in at that height. Lines belong to one piece when their widths meet. Supports, skirt, brim, and prime tower are not counted and do not join pieces. Several pieces are normal for several objects or for legs and arms; a piece that rests on nothing in the layer below, nor on a support under it, is printed in the air, and gets a warning (`--show pieces` draws it red). The layer after it rests on it and gets none, so look for such places with `fdm islands`.
+
+It reads G-code from ElegooSlicer, OrcaSlicer, BambuStudio, and PrusaSlicer. The file is read from its start for every layer, about a second for 100 MB; to check them all, use `fdm islands`.
+
+## Find what is printed in the air
+
+```text
+slicecraft fdm islands enclosure.gcode
+```
+
+Checks every layer in one reading (about two seconds for 100 MB) for islands: pieces that rest on nothing in the layer below, nor on a support. Each is listed with its layer, its place, and the volume that hangs on it before it joins the rest of the print, the most first. One with 1 mm³ or more is worth a look, and a support (`fdm paint` with `supports: enforce`) or a changed model. Less is a crumb or a hair, of which a detailed figure can have hundreds.
+
+It also tells in how many layers the print is more than one piece, and in how many the nozzle travels without laying filament. A vase should be one piece everywhere, with travels only in its bottom layers and the last one.
 
 ## Thumbnails for G-code sliced elsewhere
 

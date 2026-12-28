@@ -2,9 +2,9 @@
 //! credentials, JSON and GraphQL calls, streamed downloads, and errors that
 //! say which credential to check.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -13,7 +13,12 @@ use ureq::{Agent, Request, Response};
 use url::Url;
 
 use crate::cache::Cache;
-use crate::Spec;
+use crate::{clean, Spec};
+
+/// The most one download may take. Far above any model file, and still an
+/// end for a server that never stops sending.
+const MAX_BYTES: u64 = 4 << 30;
+const MAX_TIME: Duration = Duration::from_secs(60 * 60);
 
 /// Whether a reply may come from, and go to, the cache: only metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,16 +202,21 @@ impl Http {
         Ok(match reply["errors"].as_array().and_then(|e| e.first()) {
             Some(error) => Err(error["message"]
                 .as_str()
-                .unwrap_or("GraphQL error")
-                .to_string()),
+                .map_or("GraphQL error".into(), clean)),
             None => Ok(reply["data"].clone()),
         })
     }
 
     /// Stream the response body into `to`.
     pub fn save(&self, request: Request, to: &mut dyn Write) -> Result<u64> {
-        let mut body = self.call(request, None)?.into_reader();
-        Ok(std::io::copy(&mut body, to)?)
+        // Not the request's own timeout: that would replace the one for a
+        // single read, which ends a stalled download much sooner.
+        copy_within(
+            self.call(request, None)?.into_reader(),
+            to,
+            MAX_BYTES,
+            MAX_TIME,
+        )
     }
 
     fn call(&self, request: Request, body: Option<&Value>) -> Result<Response> {
@@ -249,6 +259,40 @@ impl Http {
     }
 }
 
+/// Copy `from` into `to`, at most `max_bytes` and for at most `max_time`.
+fn copy_within(
+    mut from: impl Read,
+    to: &mut dyn Write,
+    max_bytes: u64,
+    max_time: Duration,
+) -> Result<u64> {
+    let start = Instant::now();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut total = 0;
+    loop {
+        let n = match from.read(&mut buffer) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        total += n as u64;
+        if total > max_bytes {
+            bail!(
+                "the download is larger than {} MB; stopped",
+                max_bytes >> 20
+            );
+        }
+        if start.elapsed() > max_time {
+            bail!(
+                "the download took longer than {} minutes; stopped",
+                max_time.as_secs() / 60
+            );
+        }
+        to.write_all(&buffer[..n])?;
+    }
+}
+
 /// A reply with an error status, so a provider can tell a refusal from a
 /// failure.
 #[derive(Debug)]
@@ -272,9 +316,17 @@ pub(crate) fn refused(error: &anyhow::Error) -> bool {
         .is_some_and(|s| matches!(s.code, 401 | 403))
 }
 
+/// Whether `error` is the server not understanding the request (HTTP 400),
+/// which is also how some answer a GraphQL field they do not have.
+pub(crate) fn misunderstood(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<HttpStatus>()
+        .is_some_and(|s| s.code == 400)
+}
+
 /// The start of a reply on one line, for an error message.
 fn excerpt(text: &str) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = clean(text).split_whitespace().collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(300) {
         Some((at, _)) => format!("{}…", &line[..at]),
         None => line,
@@ -289,6 +341,30 @@ pub(crate) fn bearer(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_has_an_end() {
+        let hour = Duration::from_secs(3600);
+        let mut out = Vec::new();
+        assert_eq!(
+            copy_within(&[7; 100][..], &mut out, 100, hour).unwrap(),
+            100
+        );
+        assert_eq!(out, [7; 100]);
+        let endless = || std::io::repeat(0);
+        let e = copy_within(endless(), &mut std::io::sink(), 3 << 20, hour).unwrap_err();
+        assert!(e.to_string().contains("larger than 3 MB"), "{e}");
+        let e = copy_within(endless(), &mut std::io::sink(), u64::MAX, Duration::ZERO);
+        assert!(e.unwrap_err().to_string().contains("took longer"));
+    }
+
+    #[test]
+    fn a_servers_escape_sequences_do_not_reach_the_terminal() {
+        assert_eq!(
+            excerpt("no\u{1b}[31m\n such\u{7}  file"),
+            "no [31m such file"
+        );
+    }
 
     #[test]
     fn credentials_go_only_to_the_api_origin() {

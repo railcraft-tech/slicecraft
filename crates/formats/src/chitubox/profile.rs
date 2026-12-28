@@ -11,6 +11,7 @@
 //! made from one of its own: the installed profile for the machine, or one
 //! the user exported.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -18,7 +19,7 @@ use serde_json::{json, Value};
 use slicecraft_application::ports::{MadeProfile, ProfileWritten, ResinProfiles};
 use slicecraft_domain::resin::ResinSettings;
 
-use crate::mesh_file::{create_parent, temp_beside};
+use crate::mesh_file::Pending;
 
 /// The folder of CHITUBOX's data: `$SLICECRAFT_CHITUBOX_CONFIG`, else
 /// `$XDG_DATA_HOME/chitubox2_0`, else `~/.local/share/chitubox2_0`.
@@ -176,17 +177,7 @@ pub fn apply(slice: &mut Value, s: &ResinSettings) -> Vec<String> {
         // Which of the two the printer waits by: rest times, unless only
         // light-off delays are set.
         let delays = s.light_off_delay > 0.0 || s.bottom_light_off_delay > 0.0;
-        let rests = [
-            s.wait_before_cure,
-            s.bottom_wait_before_cure,
-            s.wait_after_cure,
-            s.bottom_wait_after_cure,
-            s.wait_after_lift,
-            s.bottom_wait_after_lift,
-        ]
-        .iter()
-        .any(|w| *w > 0.0);
-        let mode = if delays && !rests {
+        let mode = if delays && !s.uses_waits() {
             "Light off delay"
         } else {
             "Resting time"
@@ -351,17 +342,11 @@ pub fn make(template: &Path, s: &ResinSettings, name: &str) -> Result<MadeProfil
 
 /// Write a made profile to `path`, beside it first and renamed into place.
 pub fn save(profile: &MadeProfile, path: &Path) -> Result<()> {
-    create_parent(path)?;
-    let temp = temp_beside(path);
-    let result = (|| {
-        std::fs::write(&temp, &profile.bytes)
-            .with_context(|| format!("cannot write {}", path.display()))?;
-        std::fs::rename(&temp, path).with_context(|| format!("cannot write {}", path.display()))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
+    let (pending, mut file) = Pending::create(path)?;
+    file.write_all(&profile.bytes)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    drop(file);
+    pending.commit()
 }
 
 /// CHITUBOX profiles on disk.

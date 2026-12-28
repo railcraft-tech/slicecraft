@@ -3,3 +3,4 @@
 .slicecraft/
 .openidea/
 __pycache__/
+*.log

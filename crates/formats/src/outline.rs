@@ -46,6 +46,7 @@ pub fn read(path: &Path) -> Result<OutlineFile> {
                             triangles,
                         }],
                         unprintable: false,
+                        supports: false,
                         slots: vec![1],
                     }],
                 },
@@ -82,6 +83,7 @@ pub fn of_shallow(shallow: &crate::orca::Shallow) -> Outline {
                 name: o.name.clone(),
                 transform: o.transform,
                 unprintable: o.unprintable,
+                supports: o.is_supports(),
                 // A light part's paint lists its distinct codes.
                 slots: o.printed_slots(),
                 parts: o
@@ -110,7 +112,7 @@ pub fn plate_bounds(vertices: &[[f32; 3]], t: &Transform) -> Bounds {
         }
         b
     };
-    let threads = crate::parallel::threads();
+    let threads = slicecraft_application::parallel::threads();
     if vertices.len() < 200_000 || threads < 2 {
         return measure(vertices);
     }

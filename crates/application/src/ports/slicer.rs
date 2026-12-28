@@ -5,6 +5,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::fdm::settings::Config;
+use crate::task::Task;
 
 /// Which kind of preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,10 @@ pub trait FdmSlicer: Sync {
     /// The preset called `name`, flattened through `inherits`; `None` when
     /// there is no such preset.
     fn preset(&self, kind: PresetKind, name: &str) -> Result<Option<Config>>;
+    /// The preset that came with the slicer which `name` is or is made from:
+    /// `name` itself, or the nearest such parent of a user's preset. `None`
+    /// when `name` is not installed or comes from none.
+    fn system_preset(&self, kind: PresetKind, name: &str) -> Option<String>;
     /// Names of presets of `kind` whose name contains `filter`.
     fn presets(&self, kind: PresetKind, filter: &str) -> Vec<String>;
     /// The complete project config the slicer itself makes from these
@@ -60,7 +65,15 @@ pub trait FdmSlicer: Sync {
         machine: &Config,
         process: &Config,
         filaments: &[Config],
+        task: &Task,
     ) -> Result<Config>;
-    /// Slice every plate of `project` into `out_dir`.
-    fn slice(&self, project: &Path, out_dir: &Path, timeout: Duration) -> Result<SliceRun>;
+    /// Slice every plate of `project` into `out_dir`. The slicer is stopped
+    /// after `timeout`, or as soon as `task` is.
+    fn slice(
+        &self,
+        project: &Path,
+        out_dir: &Path,
+        timeout: Duration,
+        task: &Task,
+    ) -> Result<SliceRun>;
 }

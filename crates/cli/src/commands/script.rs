@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use clap::Args;
 use serde::Deserialize;
+use slicecraft_application::task::Task;
 
 use super::args::OutputFormat;
 use super::load_config;
@@ -62,8 +63,12 @@ pub struct ScriptEntry {
 #[derive(Debug, Clone, Default, Args, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReferenceArgs {
-    /// One tool, function, type, data structure, or entry.
+    /// One tool, function, type, data structure, or entry. None: the index.
     pub object: Option<String>,
+    /// Every entry in full instead of the index.
+    #[arg(long)]
+    #[serde(default)]
+    pub all: bool,
     /// Also list Rhai's built-in functions.
     #[arg(long)]
     #[serde(default)]
@@ -81,14 +86,8 @@ pub struct ApiArgs {
     pub object: Option<String>,
 }
 
-/// Run a script. `progress` hears a line after each tool call, for MCP
-/// progress notifications.
-pub fn run(
-    cwd: &Path,
-    args: &RunArgs,
-    frontend: Frontend,
-    progress: Option<super::files::Progress>,
-) -> Outcome {
+/// Run a script for `task`, which hears a line after each tool call.
+pub fn run(cwd: &Path, args: &RunArgs, frontend: Frontend, task: &Task) -> Outcome {
     let request = (|| {
         let (source, imports) = match (&args.code, &args.file, &args.name) {
             (Some(code), None, None) => (code.clone(), cwd.to_path_buf()),
@@ -131,7 +130,7 @@ pub fn run(
             limits,
             output_dir: args.output_dir.as_ref().map(|d| place(cwd, d)),
             frontend,
-            progress,
+            task: task.clone(),
         })
     })();
     match request {
@@ -171,7 +170,13 @@ pub fn api(_cwd: &Path, args: &ApiArgs) -> Outcome {
 
 pub fn reference(cwd: &Path, args: &ReferenceArgs) -> Outcome {
     Outcome::from_result((|| {
-        let reference = script::reference::build(cwd, args.object.as_deref(), args.builtins)?;
+        if args.all && args.object.is_some() {
+            bail!("object names one entry, all prints every one: give one of them");
+        }
+        let mut reference = script::reference::build(cwd, args.object.as_deref(), args.builtins)?;
+        if args.object.is_none() && !args.all {
+            reference = script::reference::index(reference);
+        }
         Outcome::report(&reference, args.format.is_json(), || {
             script::reference::markdown(&reference)
         })

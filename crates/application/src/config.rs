@@ -7,8 +7,10 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use slicecraft_domain::fdm::Filament;
-use slicecraft_domain::printer::{Catalog, Printer, PrinterKind, Source};
+use slicecraft_domain::printer::{Catalog, Printer, PrinterKind, ResinFormat, Source};
 use slicecraft_domain::resin::ResinSettings;
+
+use crate::fdm::settings::BED_TYPES;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,7 +21,7 @@ pub struct Config {
     /// `printers` as written: entries by id in file order, resolved by
     /// [`parse_config`]. A YAML mapping, which refuses a repeated id.
     #[serde(default, rename = "printers")]
-    printer_entries: serde_yaml::Mapping,
+    printer_entries: serde_yaml_ng::Mapping,
     #[serde(default)]
     pub resin: ResinConfig,
     #[serde(default)]
@@ -62,9 +64,13 @@ pub struct ResinConfig {
 pub struct FdmConfig {
     /// Printer id; defaults to the Centauri Carbon 2.
     pub printer: Option<String>,
-    /// What is loaded in each slot.
+    /// What is loaded in each slot: slots 1, 2, 3, ... in any order, none
+    /// left out.
     #[serde(default)]
     pub filaments: Vec<Filament>,
+    /// The build plate stock settings are for, as the slicer names it
+    /// (`Textured PEI Plate`); defaults to the printer's own.
+    pub bed_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -81,12 +87,12 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         return Ok(Config::default());
     }
     let mut config: Config =
-        serde_yaml::from_str(text).map_err(|err| format!("slicecraft.yaml: {err}"))?;
+        serde_yaml_ng::from_str(text).map_err(|err| format!("slicecraft.yaml: {err}"))?;
     let mut catalog = Catalog::built_in();
     for (key, entry) in std::mem::take(&mut config.printer_entries) {
         let id = match key {
-            serde_yaml::Value::String(id) => id,
-            other => serde_yaml::to_string(&other)
+            serde_yaml_ng::Value::String(id) => id,
+            other => serde_yaml_ng::to_string(&other)
                 .map_err(|e| e.to_string())?
                 .trim()
                 .to_string(),
@@ -100,6 +106,8 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
             .map_err(|e| format!("slicecraft.yaml printers.{id}: {e}"))?;
     }
     config.printers = catalog;
+    check_resin(&config)?;
+    check_fdm(&mut config)?;
     if let Some(output) = &config.library.output {
         let path = std::path::Path::new(output);
         if path.is_absolute()
@@ -120,6 +128,79 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         }
     }
     Ok(config)
+}
+
+/// What `resin` names exists: the printer, the format, and every setting.
+fn check_resin(config: &Config) -> Result<(), String> {
+    if let Some(id) = &config.resin.printer {
+        let p = config
+            .printers
+            .find(id)
+            .map_err(|e| format!("slicecraft.yaml resin.printer: {e}"))?;
+        if p.resin().is_none() {
+            return Err(format!(
+                "slicecraft.yaml resin.printer: {id} is not a resin printer"
+            ));
+        }
+    }
+    if let Some(format) = &config.resin.format {
+        if ResinFormat::of_extension(format).is_none() {
+            return Err(format!(
+                "slicecraft.yaml resin.format: '{format}' is not a format slicecraft writes; use goo"
+            ));
+        }
+    }
+    let mut known = ResinSettings::default();
+    for (key, value) in &config.resin.settings {
+        known
+            .set(key, value)
+            .map_err(|e| format!("slicecraft.yaml resin.settings: {e}"))?;
+    }
+    Ok(())
+}
+
+/// What `fdm` names exists; its filaments are put in slot order.
+fn check_fdm(config: &mut Config) -> Result<(), String> {
+    if let Some(id) = &config.fdm.printer {
+        let p = config
+            .printers
+            .find(id)
+            .map_err(|e| format!("slicecraft.yaml fdm.printer: {e}"))?;
+        if p.fdm().is_none() {
+            return Err(format!(
+                "slicecraft.yaml fdm.printer: {id} is not an FDM printer"
+            ));
+        }
+    }
+    if let Some(bed) = &config.fdm.bed_type {
+        if !BED_TYPES.contains(&bed.as_str()) {
+            return Err(format!(
+                "slicecraft.yaml fdm.bed_type: '{bed}' is not a plate the slicer knows. Use {}",
+                BED_TYPES.join(", ")
+            ));
+        }
+    }
+    let filaments = &mut config.fdm.filaments;
+    filaments.sort_by_key(|f| f.slot);
+    for (i, f) in filaments.iter().enumerate() {
+        let wanted = i as u32 + 1;
+        if f.slot != wanted {
+            let what = format!("{} {}", f.material, f.color.hex());
+            return Err(match filaments[..i].last() {
+                Some(before) if before.slot == f.slot => format!(
+                    "slicecraft.yaml fdm.filaments: slot {} is given twice ({} {}, {what})",
+                    f.slot,
+                    before.material,
+                    before.color.hex()
+                ),
+                _ => format!(
+                    "slicecraft.yaml fdm.filaments: slot {wanted} is missing, but slot {} ({what}) is given: number the slots 1, 2, 3, ...",
+                    f.slot
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Keys of a printer entry that are not machine data.
@@ -324,6 +405,52 @@ scripts:
         let e = parse_config("library: { providers: { thingiverse: { url: x } } }").unwrap_err();
         assert!(e.contains("unknown field `providers`"), "{e}");
         assert!(parse_config("").unwrap().scripts.is_empty());
+    }
+
+    #[test]
+    fn filament_slots_are_read_and_checked() {
+        let slots = |text: &str| parse_config(&format!("fdm:\n  filaments:\n{text}"));
+        let c = slots(
+            "    - { slot: 2, material: PETG, color: \"#FF0000\" }\n    - { slot: 1, material: PLA, color: \"#00FF00\" }\n",
+        )
+        .unwrap();
+        let in_order: Vec<_> = c
+            .fdm
+            .filaments
+            .iter()
+            .map(|f| (f.slot, f.material.as_str()))
+            .collect();
+        assert_eq!(in_order, [(1, "PLA"), (2, "PETG")]);
+        let e = slots("    - { slot: 3, material: PLA, color: red }\n").unwrap_err();
+        assert!(e.contains("slot 1 is missing"), "{e}");
+        let e = slots(
+            "    - { slot: 1, material: PLA, color: red }\n    - { slot: 1, material: PETG, color: blue }\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("slot 1 is given twice"), "{e}");
+        let e = slots("    - { slot: 1, material: PLA, color: red, presset: x }\n").unwrap_err();
+        assert!(e.contains("presset"), "{e}");
+    }
+
+    #[test]
+    fn names_that_exist_nowhere_are_refused_where_they_stand() {
+        for (text, part) in [
+            ("resin: { printer: saturn5 }", "resin.printer"),
+            (
+                "resin: { printer: centauri-carbon-2 }",
+                "not a resin printer",
+            ),
+            ("resin: { format: ctb }", "resin.format"),
+            ("resin: { settings: { exposur: 2 } }", "exposur"),
+            ("fdm: { printer: nope }", "fdm.printer"),
+            ("fdm: { printer: saturn4-ultra-16k }", "not an FDM printer"),
+            ("fdm: { bed_type: Glass }", "Textured PEI Plate"),
+        ] {
+            let e = parse_config(text).unwrap_err();
+            assert!(e.starts_with("slicecraft.yaml ") && e.contains(part), "{e}");
+        }
+        let c = parse_config("fdm: { bed_type: Textured PEI Plate }").unwrap();
+        assert_eq!(c.fdm.bed_type.as_deref(), Some("Textured PEI Plate"));
     }
 
     fn printer(text: &str, id: &str) -> Printer {

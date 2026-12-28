@@ -249,10 +249,16 @@ impl Object {
         used
     }
 
+    /// Whether the object holds supports slicecraft made.
+    pub fn is_supports(&self) -> bool {
+        marked_supports(&self.settings)
+    }
+
     /// What [`Outline`] keeps of the object.
     pub fn outline(&self) -> ObjectOutline {
         ObjectOutline {
             name: self.name.clone(),
+            supports: self.is_supports(),
             transform: self.transform,
             unprintable: self.unprintable,
             slots: self.printed_slots(),
@@ -286,6 +292,17 @@ impl Object {
                 .then(&Transform::translation([0.0, 0.0, -b.min[2]]));
         }
     }
+}
+
+/// The object setting that marks supports slicecraft made, so a user's own
+/// object called Supports is never taken for them.
+pub const SUPPORTS_MARK: (&str, &str) = ("slicecraft_supports", "1");
+
+/// Whether an object with these settings holds supports slicecraft made.
+pub fn marked_supports(settings: &[(String, String)]) -> bool {
+    settings
+        .iter()
+        .any(|(k, v)| (k.as_str(), v.as_str()) == SUPPORTS_MARK)
 }
 
 /// The slots painted triangles use, from the slicer's paint codes.
@@ -323,6 +340,8 @@ pub struct ObjectOutline {
     pub parts: Vec<PartOutline>,
     /// The slicer leaves the object out of the print.
     pub unprintable: bool,
+    /// The object holds supports slicecraft made.
+    pub supports: bool,
     /// Slots the printed parts print with, paint included.
     pub slots: Vec<u32>,
 }

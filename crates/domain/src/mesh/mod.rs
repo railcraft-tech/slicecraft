@@ -6,6 +6,7 @@
 
 mod builder;
 mod stats;
+pub mod topology;
 
 pub use builder::MeshBuilder;
 pub use stats::{MeshStats, Topology};

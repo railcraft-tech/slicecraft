@@ -13,11 +13,13 @@ use self::output::Outcome;
 pub mod args;
 pub mod fdm;
 pub mod files;
+pub mod gcode;
 pub mod library;
 pub mod mcp;
 pub mod mesh;
 pub mod output;
 pub mod printers;
+pub mod progress;
 pub mod resin;
 pub mod script;
 pub mod skills;
@@ -28,6 +30,8 @@ pub struct Tool {
     pub input_schema: Value,
     /// Reads nothing outside its arguments and writes no file.
     pub read_only: bool,
+    /// Talks to services on the internet.
+    pub open_world: bool,
     /// What a script gets back, and what `format: json` prints.
     pub returns: Returns,
     /// Parses the arguments, `cwd` included, and runs the command with the
@@ -46,6 +50,9 @@ pub enum Returns {
     /// Data: a map or an array. The schema comes from the Rust type the
     /// command serialises, with its `///` field comments as descriptions.
     Data(fn(&mut SchemaGenerator) -> Schema),
+    /// The same, a map with one more field: `picture`, an `Artifact` holding
+    /// a PNG.
+    Pictured(fn(&mut SchemaGenerator) -> Schema),
     /// A text report.
     Text,
     /// An `Artifact` holding a PNG.
@@ -66,11 +73,20 @@ impl Returns {
                     "Map".into()
                 }
             }
+            Self::Pictured(_) => "Map".into(),
             Self::Text => "String".into(),
             Self::Picture => "Artifact".into(),
             Self::Run => "Dynamic".into(),
         }
     }
+}
+
+/// Schemas of what tools return: fields as serde writes them, so a field
+/// only output has (`Printer::source`) is there too.
+pub fn results_schema() -> SchemaGenerator {
+    schemars::generate::SchemaSettings::default()
+        .for_serialize()
+        .into_generator()
 }
 
 fn data<T: JsonSchema>(generator: &mut SchemaGenerator) -> Schema {
@@ -83,6 +99,7 @@ macro_rules! tool {
         name: $name:literal,
         description: $description:expr,
         read_only: $read_only:expr,
+        $(open_world: $open_world:expr,)?
         returns: $returns:expr,
         input_schema: $schema:expr,
         run: |$cwd:ident, $files:pat, $args:ident: $ty:ty| $body:expr $(,)?
@@ -91,6 +108,7 @@ macro_rules! tool {
             name: $name,
             description: $description,
             read_only: $read_only,
+            open_world: [$($open_world,)? false][0],
             returns: $returns,
             input_schema: $schema,
             run: |value, files| {
@@ -129,7 +147,7 @@ fn image_output(default: &str) -> Value {
     json!({"type": "string", "description": format!("PNG path relative to cwd, or inline to get the picture in the response. Defaults to {default}.")})
 }
 
-/// One `fdm_paint` op, shared with `mesh_render` `paint`.
+/// One `fdm_paint` op. `mesh_render` `paint` takes the same, and refers to it.
 fn paint_op_schema() -> Value {
     let numbers = |d: &str| json!({"type": "array", "items": {"type": "number"}, "description": d});
     json!({
@@ -142,7 +160,7 @@ fn paint_op_schema() -> Value {
             "object": {"type": "string", "description": "Object index or name. Defaults to the call's object, else every object."},
             "z": numbers("[FROM, TO]: a height band in plate mm."),
             "box": numbers("[X0, Y0, Z0, X1, Y1, Z1] in plate mm."),
-            "facing": {"type": "string", "enum": ["up", "down", "side", "any"], "description": "Only triangles facing this way."},
+            "facing": {"type": "string", "enum": args::FACINGS, "description": "Only triangles facing this way."},
             "sphere": numbers("[X, Y, Z, R]: inside a sphere, plate mm."),
             "ellipsoid": numbers("[X, Y, Z, RX, RY, RZ]: inside an axis-aligned ellipsoid."),
             "cylinder": numbers("[X0, Y0, Z0, X1, Y1, Z1, R]: within R of the segment (a capsule): straps, limbs, sleeves."),
@@ -154,7 +172,8 @@ fn paint_op_schema() -> Value {
                 "properties": {
                     "origin": {"type": "array", "items": {"type": "number"}, "description": "[U, V]: view mm of the picture's top-left corner."},
                     "mm_per_px": {"type": "number", "description": "Millimetres per pixel."}
-                }
+                },
+                "required": ["origin", "mm_per_px"]
             },
             "image": {"type": "string", "description": "A PNG label picture in frame's pixels (draw it over a mesh_render picture of the same view, size, and frame). Pixels in a palette colour paint that slot; other pixels are left alone."},
             "palette": {"type": "object", "additionalProperties": {"type": "integer"}, "description": "For image: colour to slot, for example {\"#c8102e\": 4, \"#1a1a1a\": 2}. Slot 0 erases."},
@@ -172,7 +191,8 @@ fn paint_op_schema() -> Value {
                     "max_angle": {"type": "number", "description": "Degrees between neighbouring triangles' normals. Defaults to 30."},
                     "seed_angle": {"type": "number", "description": "Degrees between a triangle's normal and the seed triangle's. Defaults to 75, so a fill does not creep round a gently curved, finely meshed surface; 180 turns it off."},
                     "stop_at_paint": {"type": "boolean", "description": "Stop at triangles of another slot than the seed's. Defaults to true."}
-                }
+                },
+                "required": ["seed"]
             },
             "only": {"type": "array", "items": {"type": "integer"}, "description": "Paint only over these slots (unpainted surface counts as its part's slot). With no other selection, recolours: {\"slot\": 4, \"only\": [3]}."},
             "except": {"type": "array", "items": {"type": "integer"}, "description": "Never paint over these slots."},
@@ -220,6 +240,7 @@ fn registry() -> Vec<Tool> {
             name: "library_search",
             description: "Search online model libraries for models matching words, all providers at once: Printables, MakerWorld, Thingiverse, Cults3D, a PrintStash server, and the user's own Meshy tasks. Each hit has PROVIDER:ID for library_files and library_fetch, title, author, page, thumbnail, and what the provider tells in a search (licence, size in mm, likes, downloads, price). Providers lacking a credential are skipped and say which; one failing provider is listed in errors, not fatal.",
             read_only: true,
+            open_world: true,
             returns: Returns::Data(data::<slicecraft_application::library::SearchReport>),
             input_schema: schema(
                 json!({
@@ -236,6 +257,7 @@ fn registry() -> Vec<Tool> {
             name: "library_files",
             description: "A model in an online library with its attributes and files: title, author, licence, page, thumbnail, size in mm, likes, downloads, price, description, tags, and print details where the provider gives them (layer height, nozzle, infill, supports, parts, print time, filament grams, materials, printer; per MakerWorld print profile too); each file's name and size. Takes a page URL (printables.com/model/..., makerworld.com/.../models/..., thingiverse.com/thing:..., cults3d.com/.../3d-model/..., a PrintStash /models/N) or PROVIDER:ID (meshy:TASK_ID). Printables and MakerWorld list without credentials.",
             read_only: true,
+            open_world: true,
             returns: Returns::Data(data::<slicecraft_application::ports::RemoteModel>),
             input_schema: schema(
                 json!({
@@ -251,6 +273,7 @@ fn registry() -> Vec<Tool> {
             name: "library_fetch",
             description: "Download a model's files from an online library into a directory: by default every model file, mesh or CAD (STL, 3MF, OBJ with MTL, AMF, PLY, GLB, glTF, FBX, STEP, IGES, ...); file patterns pick others (zip, G-code). Reports each file's path and whether slicecraft's tools read it (STL, 3MF), for mesh_info, resin_slice, or fdm_project next. Downloads need the provider's credentials (library_providers).",
             read_only: false,
+            open_world: true,
             returns: Returns::Data(data::<slicecraft_application::library::FetchReport>),
             input_schema: schema(
                 json!({
@@ -261,7 +284,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["model"],
             ),
-            run: |cwd, _, args: library::FetchArgs| library::fetch(cwd, &args),
+            run: |cwd, files, args: library::FetchArgs| library::fetch(cwd, files.task(), &args),
         },
         tool! {
             name: "mesh_info",
@@ -313,7 +336,7 @@ fn registry() -> Vec<Tool> {
                     "fit": {"type": "string", "description": "The largest uniform size that fits a box X,Y,Z in mm, or bed: the printer's build volume. Scales up or down."},
                     "target": {"type": "array", "items": {"type": "string"}, "description": "OBJECT or OBJECT/PART, by index or name as mesh_size and fdm_info list them; each is scaled alone. None: the whole model as one group."},
                     "together": {"type": "boolean", "description": "Scale the targets as one group, with one factor and one pivot."},
-                    "pivot": {"type": "string", "enum": ["bottom", "center"], "description": "The point that stays: bottom (the default for objects and the whole model: the middle of the footprint at the lowest point) or center (the default for parts)."},
+                    "pivot": {"type": "string", "enum": args::PIVOTS, "description": "The point that stays: bottom (the default for objects and the whole model: the middle of the footprint at the lowest point) or center (the default for parts)."},
                     "arrange": {"type": "boolean", "description": "Arrange the objects on the bed afterwards, for a plate of several objects: from the front-left on an FDM bed, around the centre on a resin plate."},
                     "printer": {"type": "string", "description": "Printer id for fit bed and the fit check; defaults as in mesh_size."},
                     "format": format_property()
@@ -324,14 +347,15 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "mesh_transform",
-            description: "Scale, rotate, mirror, move, centre, or drop an STL or 3MF onto the bed, in the order given, and write a new file. 3MF keeps objects, parts, and slicer metadata. For sizes in mm, one object or part, or fitting a printer, use mesh_scale.",
+            description: "Scale, rotate, mirror, move, centre, or drop an STL or 3MF onto the bed, in the order given, and write a new file; reports its size (mesh_info checks whether it is closed). 3MF keeps objects, parts, and slicer metadata. For sizes in mm, one object or part, or fitting a printer, use mesh_scale.",
             read_only: false,
-            returns: Returns::Data(data::<slicecraft_application::mesh::SceneReport>),
+            returns: Returns::Data(data::<slicecraft_application::mesh::SizeReport>),
             input_schema: schema(
                 json!({
                     "input": {"type": "string", "description": "An STL or 3MF file."},
                     "output": {"type": "string", "description": "New .stl or .3mf file. Must differ from input."},
-                    "step": {"type": "array", "items": {"type": "string"}, "description": "Steps in order: scale=2, scale=1,1,2, scale=50%, rotate=0,0,90 (degrees about X, Y, Z), translate=10,0,0 (mm), mirror=x, center, center=X,Y, drop."}
+                    "step": {"type": "array", "items": {"type": "string"}, "description": "Steps in order: scale=2, scale=1,1,2, scale=50%, rotate=0,0,90 (degrees about X, Y, Z), translate=10,0,0 (mm), mirror=x, center, center=X,Y, drop."},
+                    "format": format_property()
                 }),
                 &["input", "output"],
             ),
@@ -339,16 +363,17 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "mesh_convert",
-            description: "Convert between STL and 3MF, or export one part. STL merges the printed parts of every object (an error when there are none); 3MF keeps objects, parts, and slicer metadata. part writes one object or part alone, any type, in plate or source coordinates.",
+            description: "Convert between STL and 3MF, or export one part. STL merges the printed parts of every object (an error when there are none); 3MF keeps objects, parts, and slicer metadata. part writes one object or part alone, any type, in plate or source coordinates. Reports the size.",
             read_only: false,
-            returns: Returns::Data(data::<slicecraft_application::mesh::SceneReport>),
+            returns: Returns::Data(data::<slicecraft_application::mesh::SizeReport>),
             input_schema: schema(
                 json!({
                     "input": {"type": "string", "description": "An STL or 3MF file."},
                     "output": {"type": "string", "description": "New .stl or .3mf file."},
                     "part": {"type": "string", "description": "Write only this object or part, OBJECT or OBJECT/PART by index or name as fdm_info lists them, whatever its type (a support blocker, for example)."},
-                    "frame": {"type": "string", "enum": ["plate", "object"], "description": "Coordinates of a part written alone: plate (default), or object, the frame of its object's source file."},
-                    "parts": {"type": "string", "enum": ["printed", "all"], "description": "printed (default): an STL gets printed parts only, and having none is an error. all: modifiers, blockers, and enforcers too."}
+                    "frame": {"type": "string", "enum": args::FRAMES, "description": "Coordinates of a part written alone: plate (default), or object, the frame of its object's source file."},
+                    "parts": {"type": "string", "enum": ["printed", "all"], "description": "printed (default): an STL gets printed parts only, and having none is an error. all: modifiers, blockers, and enforcers too."},
+                    "format": format_property()
                 }),
                 &["input", "output"],
             ),
@@ -363,14 +388,14 @@ fn registry() -> Vec<Tool> {
                 json!({
                     "input": {"type": "string", "description": "An STL or 3MF file; in scripts also a memory project mem:NAME."},
                     "output": image_output("<name>-<view>.png"),
-                    "view": {"type": "string", "enum": ["iso", "top", "bottom", "front", "back", "left", "right"], "description": "Defaults to iso. The six axis views are the ones fdm_paint view takes."},
+                    "view": {"type": "string", "enum": args::VIEWS, "description": "Defaults to iso. The six axis views are the ones fdm_paint view takes."},
                     "size": {"type": "integer", "description": "Square side in pixels, 16 to 4096. Defaults to 512."},
                     "origin": {"type": "array", "items": {"type": "number"}, "description": "[U, V]: view mm of the picture's top-left corner. With mm_per_px it fixes the frame, so pictures and fdm_paint pixels agree. The notes print the frame used."},
                     "mm_per_px": {"type": "number", "description": "Millimetres per pixel, with origin."},
                     "grid": {"type": "number", "description": "Draw lines every this many mm with labels in plate millimetres (axis views), to read coordinates off the picture."},
                     "show": {"type": "string", "enum": ["colors", "supports", "seam", "overhangs"], "description": "colors (default): slot colours. supports or seam: that paint, enforced green and blocked red. overhangs: downward faces that need supports in orange."},
                     "overhang_angle": {"type": "number", "description": "With show overhangs: faces flatter than this many degrees from horizontal. Defaults to 30, OrcaSlicer's support_threshold_angle."},
-                    "paint": {"type": "array", "items": paint_op_schema(), "description": "fdm_paint ops to show as if applied, without writing anything: check a region before painting it."}
+                    "paint": {"type": "array", "items": {"type": "object"}, "description": "fdm_paint ops to show as if applied, without writing anything: check a region before painting it. Each is one item of fdm_paint ops, with the same fields."}
                 }),
                 &["input"],
             ),
@@ -386,11 +411,11 @@ fn registry() -> Vec<Tool> {
                     "input": {"type": "string", "description": "An STL or 3MF file."},
                     "output": {"type": "string", "description": "The .goo file. Defaults to the input name with .goo."},
                     "printer": {"type": "string", "description": "Printer id. Defaults to resin.printer in slicecraft.yaml, then saturn4-ultra-16k."},
-                    "file_format": {"type": "string", "enum": ["goo"], "description": "goo, the only format slicecraft writes."},
+                    "file_format": {"type": "string", "description": "goo, the only format slicecraft writes."},
                     "set": set_property(),
                     "keep_position": {"type": "boolean", "description": "Keep the model's coordinates: plate centre is X = Y = 0."},
                     "threads": {"type": "integer", "description": "Worker threads. Defaults to every core."},
-                    "supports": {"type": "string", "enum": ["none", "light", "medium", "heavy"], "description": "Add supports before slicing, as resin_supports does: the model lifted above a pad on a tree of supports. Defaults to none. To check or edit supports first, use resin_supports and slice its output."},
+                    "supports": {"type": "string", "enum": args::RESIN_SUPPORTS, "description": "Add supports before slicing, as resin_supports does: the model lifted above a pad on a tree of supports. Defaults to none. To check or edit supports first, use resin_supports and slice its output."},
                     "support_set": {"type": "array", "items": {"type": "string"}, "description": "Support settings as KEY=VALUE over the preset, for example [\"tip_diameter=0.35\", \"lift=3\"]. resin_supports lists the keys."},
                     "format": format_property()
                 }),
@@ -423,7 +448,7 @@ fn registry() -> Vec<Tool> {
                 json!({
                     "input": {"type": "string", "description": "An STL or 3MF file; in scripts also mem:NAME. Supports it already has (an object named Supports) are replaced."},
                     "output": {"type": "string", "description": "The supported model: .3mf, .stl, or in scripts mem:NAME."},
-                    "preset": {"type": "string", "enum": ["medium", "light", "heavy"], "description": "light: thin tips (0.3 mm) far apart, for small detailed models; medium (default): 0.4 mm tips; heavy: 0.55 mm tips close together, for big heavy parts."},
+                    "preset": {"type": "string", "enum": args::RESIN_PRESETS, "description": "light: thin tips (0.3 mm) far apart, for small detailed models; medium (default): 0.4 mm tips; heavy: 0.55 mm tips close together, for big heavy parts."},
                     "set": {"type": "array", "items": {"type": "string"}, "description": "Settings over the preset as KEY=VALUE, in order: tip_diameter, tip_length, penetration, pillar_diameter (scales max_diameter and base_diameter too), max_diameter, base_diameter, spacing (between points on the flattest overhangs; steeper faces up to 75 degrees get them up to 3 times further apart), overhang_angle (faces flatter than this from horizontal get points at spacing), branch_angle (from vertical), merge_distance (longest leg of a join), clearance, lift (model above the pad; at least what a head, a foot, and a branch need), pad_thickness (0: no pad), pad_margin, sides."},
                     "points": {"type": "array", "items": {"type": "string"}, "description": "Extra support points as \"X,Y,Z\" in the input file's coordinates (as mesh_info, mesh_render frames, and resin_islands of the input give them), on or near the surface. Run again on an earlier output, that output's coordinates are the input's."},
                     "remove": {"type": "array", "items": {"type": "string"}, "description": "\"X,Y,Z,R\" in the input file's coordinates: no automatic support point within R mm of X,Y,Z (to keep tips off a face that must stay clean)."},
@@ -449,7 +474,7 @@ fn registry() -> Vec<Tool> {
                     "printer": {"type": "string", "description": "Printer id. Defaults to resin.printer in slicecraft.yaml, then saturn4-ultra-16k."},
                     "set": set_property(),
                     "keep_position": {"type": "boolean", "description": "Keep the models' coordinates (plate centre is X = Y = 0) instead of centring them on the plate."},
-                    "supports": {"type": "string", "enum": ["none", "light", "medium", "heavy"], "description": "Add supports first, as resin_supports does (replacing supports the input has). Defaults to none: the input's supports, if any, as they are."},
+                    "supports": {"type": "string", "enum": args::RESIN_SUPPORTS, "description": "Add supports first, as resin_supports does (replacing supports the input has). Defaults to none: the input's supports, if any, as they are."},
                     "support_set": {"type": "array", "items": {"type": "string"}, "description": "Support settings as KEY=VALUE over the preset, for example [\"tip_diameter=0.35\", \"lift=3\"]. resin_supports lists the keys."},
                     "profile": {"type": "string", "description": "The CHITUBOX profile with the print settings, ending in .cfgx. Defaults to the output name with .cfgx; none writes no profile."},
                     "profile_template": {"type": "string", "description": "A CHITUBOX profile (.cfgx, from CHITUBOX's Settings > Export single profile) to make the profile from. Defaults to the installed CHITUBOX's profile for the printer (in ~/.local/share/chitubox2_0, or $SLICECRAFT_CHITUBOX_CONFIG)."},
@@ -518,14 +543,14 @@ fn registry() -> Vec<Tool> {
                 json!({
                     "input": {"type": "string", "description": "A .goo file."},
                     "output": {"type": "string", "description": "The new file; its extension picks the format."},
-                    "file_format": {"type": "string", "enum": ["goo"], "description": "goo, the only format."},
+                    "file_format": {"type": "string", "description": "goo, the only format."},
                     "set": set_property(),
                     "keep_layer_exposure": {"type": "boolean", "description": "Keep per-layer exposures from the file."},
                     "format": format_property()
                 }),
                 &["input", "output"],
             ),
-            run: |cwd, _, args: resin::EditArgs| resin::edit(cwd, &args),
+            run: |cwd, files, args: resin::EditArgs| resin::edit(cwd, files, &args),
         },
         tool! {
             name: "resin_settings",
@@ -586,7 +611,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "fdm_settings",
-            description: "Give an existing project 3MF other slicer settings, keeping its objects, parts, slots, part types, paint, and per-object settings: from a template project, from the installed slicer's stock presets (nozzle, process), new filaments, single settings with set, or supports (type, angle, from the bed only, support and interface slots). The prime tower is moved onto free bed when it would leave it.",
+            description: "Give an existing project 3MF other slicer settings, keeping its objects, parts, slots, part types, paint, and per-object settings: from a template project, from the installed slicer's stock presets (nozzle, process), new filaments, single settings with set, or supports (type, angle, from the bed only, support and interface slots). The report's changes lists every setting that now differs from the presets. set spiral_mode=1 is enough for vase mode. The prime tower is moved onto free bed when it would leave it.",
             read_only: false,
             returns: Returns::Data(data::<fdm::ProjectReport>),
             input_schema: schema(
@@ -599,7 +624,7 @@ fn registry() -> Vec<Tool> {
                     "filament": {"type": "array", "items": {"type": "string"}, "description": "Slots in order as MATERIAL:COLOR[:PRESET]. Alone, it changes only the filaments."},
                     "set": {"type": "array", "items": {"type": "string"}, "description": "Project settings as KEY=VALUE, applied last, for example [\"wipe_tower_y=150\", \"enable_support=1\", \"layer_height=0.16\"]. A list setting takes comma-separated values or one value for all."},
                     "keep": {"type": "array", "items": {"type": "string"}, "description": "Settings to carry over from the project's current settings onto the new ones, for example [\"enable_support\", \"support_type\", \"support_on_build_plate_only\"] when switching to another nozzle's stock presets."},
-                    "supports": {"type": "string", "enum": ["off", "normal", "tree", "normal-manual", "tree-manual"], "description": "Supports for the whole plate: off, normal or tree (generated under every overhang), or normal-manual or tree-manual (only where fdm_paint supports enforce, or support_enforcer parts, ask). Per object: fdm_edit set OBJECT:enable_support=1."},
+                    "supports": {"type": "string", "enum": args::SUPPORT_KINDS, "description": "Supports for the whole plate: off, normal or tree (generated under every overhang), or normal-manual or tree-manual (only where fdm_paint supports enforce, or support_enforcer parts, ask). Per object: fdm_edit set OBJECT:enable_support=1."},
                     "support_angle": {"type": "number", "description": "Supports under overhangs flatter than this many degrees from horizontal (support_threshold_angle, 30 in the stock presets)."},
                     "support_on_plate_only": {"type": "boolean", "description": "Supports only from the bed, never standing on the model (support_on_build_plate_only)."},
                     "support_slot": {"type": "integer", "description": "The filament slot supports print with (support_filament); 0 is each object's own."},
@@ -612,7 +637,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "fdm_info",
-            description: "Read a project 3MF: key slicer settings (nozzle, layer height, walls, infill, supports, prime tower, ironing, bed), filament slots, objects and parts with their slots, types, and per-object settings, painted triangles, and warnings. diff lists the settings that differ from another project.",
+            description: "Read a project 3MF: key slicer settings (nozzle, layer height, walls, infill, supports, prime tower, ironing, bed), every setting that differs from the presets (changes), filament slots, objects and parts with their slots, types, and per-object settings, painted triangles, and warnings. diff lists the settings that differ from another project.",
             read_only: true,
             returns: Returns::Data(data::<fdm::ProjectReport>),
             input_schema: schema(
@@ -638,7 +663,7 @@ fn registry() -> Vec<Tool> {
                     "type": {"type": "array", "items": {"type": "string"}, "description": "OBJECT/PART=TYPE with TYPE normal, modifier, support_blocker, support_enforcer, or negative."},
                     "set": {"type": "array", "items": {"type": "string"}, "description": "TARGET:KEY=VALUE with a slicer setting key, for example [\"Lid:ironing_type=top\", \"Bottom:enable_support=1\"]. An empty value removes the override."},
                     "add": {"type": "array", "items": {"type": "string"}, "description": "OBJECT+=FILE[@SLOT][:TYPE]: the file's meshes become parts of the object. Their coordinates are taken in the object's own source file (frame object), so an inlay exported with the body lands in place wherever the object was arranged. To build such objects in one call, use part groups in fdm_project."},
-                    "frame": {"type": "string", "enum": ["object", "plate"], "description": "Coordinates of added files: object (default), the frame of the object's own source file; plate, the plate coordinates fdm_info shows."},
+                    "frame": {"type": "string", "enum": args::FRAMES, "description": "Coordinates of added files: object (default), the frame of the object's own source file; plate, the plate coordinates fdm_info shows."},
                     "remove": {"type": "array", "items": {"type": "string"}, "description": "TARGET: an object, or OBJECT/PART."},
                     "format": format_property()
                 }),
@@ -674,9 +699,10 @@ fn registry() -> Vec<Tool> {
                     "slot": {"type": "integer", "description": "Filament slot, 1-based, for the one op z, box, and facing describe."},
                     "z": {"type": "string", "description": "Height band FROM-TO in plate millimetres, for example 10-12. Triangles inside are painted whole; triangles crossing it are split along it."},
                     "box": {"type": "string", "description": "X0,Y0,Z0,X1,Y1,Z1 in plate millimetres."},
-                    "facing": {"type": "string", "enum": ["up", "down", "side", "any"], "description": "Only triangles facing this way. Defaults to any."},
+                    "facing": {"type": "string", "enum": args::FACINGS, "description": "Only triangles facing this way. Defaults to any."},
                     "subdivide": {"type": "number", "description": "How finely triangles crossing the region edge are split in the paint code, mm. Defaults to a quarter of the band or box (0.2 to 2 mm)."},
-                    "ops": {"type": "array", "items": paint_op_schema(), "description": "Ops in order, later over earlier, for example [{\"slot\": 4, \"view\": \"front\", \"polygon\": [[92,118],[118,146],[150,131]]}, {\"slot\": 2, \"shell\": 3}, {\"despeckle\": 2}]."}
+                    "ops": {"type": "array", "items": paint_op_schema(), "description": "Ops in order, later over earlier, for example [{\"slot\": 4, \"view\": \"front\", \"polygon\": [[92,118],[118,146],[150,131]]}, {\"slot\": 2, \"shell\": 3}, {\"despeckle\": 2}]."},
+                    "format": format_property()
                 }),
                 &["input", "output"],
             ),
@@ -691,7 +717,7 @@ fn registry() -> Vec<Tool> {
                 json!({
                     "input": {"type": "string", "description": "A project: in scripts mem:NAME, or a .3mf file."},
                     "output": {"type": "string", "description": "The .3mf (or .stl) file to write."},
-                    "compression": {"type": "string", "enum": ["normal", "fast", "stored"], "description": "normal (default): the size slicers write; fast: about twice the size, several times quicker; stored: none."}
+                    "compression": {"type": "string", "enum": args::COMPRESSIONS, "description": "normal (default): the size slicers write; fast: about twice the size, several times quicker; stored: none."}
                 }),
                 &["input", "output"],
             ),
@@ -699,7 +725,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "fdm_slice",
-            description: "Slice a project 3MF with the installed ElegooSlicer or OrcaSlicer, headless, into G-code with the printer's thumbnail (144 x 144 on the Centauri Carbon 2). Reports print time, layers, filament per slot in grams and metres, filament changes, and the slicer's warnings. Use it to check a project before sending it to the printer.",
+            description: "Slice a project 3MF with the installed ElegooSlicer or OrcaSlicer, headless, into G-code with the printer's thumbnail (144 x 144 on the Centauri Carbon 2). Reports print time, layers, filament per slot in grams and metres, filament changes, and the slicer's warnings. It slices the project's own values; the slicer's window takes a value only when the project lists it as changed, which every slicecraft write does, and a warning names settings the project does not list. Use it to check a project before printing.",
             read_only: false,
             returns: Returns::Data(data::<fdm::SliceReport>),
             input_schema: schema(
@@ -713,6 +739,42 @@ fn registry() -> Vec<Tool> {
                 &["input"],
             ),
             run: |cwd, files, args: fdm::SliceArgs| fdm::slice(cwd, files, &args),
+        },
+        tool! {
+            name: "fdm_layer",
+            description: "One layer of sliced G-code: a picture from above with every line as wide as it is printed, and the facts: lines by kind (Outer wall, Sparse infill, Support, ...) and slot with length, width, and grams, the separate pieces the print is in at that height, which of them rest on nothing in the layer below, travels, and retractions. Lines touch when their widths meet, so pieces with one entry means the layer holds together. Use it after fdm_slice to check thin or painted details, bridges, and first layers. The picture is framed on the print; origin and mm_per_px look closer or elsewhere.",
+            read_only: false,
+            returns: Returns::Pictured(data::<slicecraft_application::fdm::layer::LayerReport>),
+            input_schema: schema(
+                json!({
+                    "input": {"type": "string", "description": "A .gcode file from ElegooSlicer, OrcaSlicer, BambuStudio, or PrusaSlicer, for example what fdm_slice wrote."},
+                    "index": {"type": "integer", "description": "Layer from 0; negative counts from the top, -1 is the last. Give index or z."},
+                    "z": {"type": "number", "description": "Instead of index: the layer printed at this height, mm."},
+                    "output": image_output("<name>-layer-<index>.png"),
+                    "show": {"type": "string", "enum": ["slots", "kinds", "pieces"], "description": "slots (default): filament colours. kinds: walls, infill, supports, ... in the slicer preview's colours. pieces: a colour per separate piece, red for one that rests on nothing, grey for supports, skirt, brim, and prime tower."},
+                    "size": {"type": "integer", "description": "The picture's longer side in pixels, 16 to 4096. Defaults to 1024. With origin the picture is square."},
+                    "origin": {"type": "array", "items": {"type": "number"}, "description": "[X, Y]: plate mm of the picture's top-left corner (Y grows upwards). With mm_per_px it fixes the frame; the report gives the frame used."},
+                    "mm_per_px": {"type": "number", "description": "Millimetres per pixel, with origin. Below 0.1 every line shows by itself."},
+                    "grid": {"type": "number", "description": "Draw lines every this many mm with labels in plate millimetres."},
+                    "format": format_property()
+                }),
+                &["input"],
+            ),
+            run: |cwd, files, args: gcode::LayerArgs| gcode::layer(cwd, files, &args),
+        },
+        tool! {
+            name: "fdm_islands",
+            description: "Check every layer of sliced G-code for islands: pieces that rest on nothing in the layer below, nor on a support, so that they are printed in the air. Each has its layer, place, and the volume that hangs on it before it joins the rest of the print, the most first: 1 mm³ or more needs a support or a changed model, less is a crumb or a hair. Also tells in how many layers the print is more than one piece, and in how many the nozzle travels without filament (in vase mode only the bottom layers and the last). Reads the file once, about two seconds for 100 MB. Look at a layer it names with fdm_layer show pieces.",
+            read_only: true,
+            returns: Returns::Data(data::<slicecraft_application::fdm::islands::FdmIslandReport>),
+            input_schema: schema(
+                json!({
+                    "input": {"type": "string", "description": "A .gcode file from ElegooSlicer, OrcaSlicer, BambuStudio, or PrusaSlicer, for example what fdm_slice wrote."},
+                    "format": format_property()
+                }),
+                &["input"],
+            ),
+            run: |cwd, files, args: gcode::IslandsArgs| gcode::islands(cwd, files, &args),
         },
         tool! {
             name: "fdm_thumbnail",
@@ -731,8 +793,9 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "script_run",
-            description: "Run a Rhai script in cwd. Every other tool is a function in it with the same arguments as a map, without cwd. Give code, file, or name. script_api documents what a script can use.",
+            description: "Run a Rhai script in cwd. Every other tool is a function in it with the same arguments as a map, without cwd. Give code, file, or name. script_reference documents what a script can use.",
             read_only: false,
+            open_world: true,
             returns: Returns::Run,
             input_schema: schema(
                 json!({
@@ -746,7 +809,7 @@ fn registry() -> Vec<Tool> {
                 &[],
             ),
             run: |cwd, files, args: script::RunArgs| {
-                script::run(cwd, &args, output::Frontend::Mcp, files.progress())
+                script::run(cwd, &args, output::Frontend::Mcp, files.task())
             },
         },
         tool! {
@@ -770,12 +833,13 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "script_reference",
-            description: "The full reference of what a script can use, generated from the code: every tool function with its arguments (type, required, description) and the data it returns, every helper function with parameter names, types and return type, every type with its methods and properties, the data structures results are made of (fields, types, descriptions), constants, and error maps. Give object for one entry; builtins adds Rhai's own library functions.",
+            description: "What a script can use, generated from the code. Without object: the index, one line per tool function, helper, type, and data structure. With object: that entry in full, with a tool's arguments (type, required, description), the data it returns, and the fields of every structure inside it. all prints every entry in full (long); builtins adds Rhai's own library functions.",
             read_only: true,
             returns: Returns::Data(data::<crate::script::reference::Reference>),
             input_schema: schema(
                 json!({
-                    "object": {"type": "string", "description": "One tool, function, type, data structure, or allowlist entry, for example resin_slice, read_text, Artifact, SliceSummary, ARGS. Omit it for everything."},
+                    "object": {"type": "string", "description": "One tool, function, type, data structure, or allowlist entry, for example resin_slice, read_text, Artifact, SliceSummary, ARGS. Omit it for the index."},
+                    "all": {"type": "boolean", "description": "Every entry in full: about 90 000 characters."},
                     "builtins": {"type": "boolean", "description": "Also list Rhai's built-in functions (strings, arrays, maps, maths) with their docs. Long."},
                     "format": format_property()
                 }),
@@ -865,7 +929,7 @@ fn schema(mut properties: Value, extra_required: &[&str]) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::tools;
     use serde::de::{DeserializeOwned, Error as _, Visitor};
     use serde_json::{json, Map, Value};
@@ -902,6 +966,58 @@ mod tests {
         let mut fields: &'static [&'static str] = &[];
         let _ = T::deserialize(Probe(&mut fields));
         fields
+    }
+
+    /// The words `T` reads, from the error for one it does not.
+    fn expected_words(error: &str) -> BTreeSet<String> {
+        let list = error.split("expected").nth(1).unwrap_or_default();
+        list.split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A schema's nested objects have the fields of the structs behind them.
+    #[test]
+    fn the_paint_op_schema_matches_the_op() {
+        use slicecraft_application::fdm::ops::{FillArgs, FrameArgs, PaintOp};
+        let op = super::paint_op_schema();
+        let check = |schema: &Value, fields: &[&str]| {
+            let named: BTreeSet<&str> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(named, fields.iter().copied().collect());
+        };
+        check(&op, field_names::<PaintOp>());
+        check(&op["properties"]["frame"], field_names::<FrameArgs>());
+        check(&op["properties"]["fill"], field_names::<FillArgs>());
+        for key in ["frame", "fill"] {
+            let part = &op["properties"][key];
+            for name in part["required"].as_array().unwrap() {
+                let mut one = sample(part);
+                one.as_object_mut().unwrap().remove(name.as_str().unwrap());
+                let without = serde_json::from_value::<PaintOp>(json!({ key: one }));
+                assert!(without.is_err(), "{key} without {name}");
+            }
+        }
+        for (key, property) in op["properties"].as_object().unwrap() {
+            let Some(words) = property["enum"].as_array() else {
+                continue;
+            };
+            let e = serde_json::from_value::<PaintOp>(json!({ key: "?" })).unwrap_err();
+            let mut read = expected_words(&e.to_string());
+            // Painting takes the views a polygon can be drawn in; iso is
+            // for pictures.
+            if key == "view" {
+                read.remove("iso");
+            }
+            let named = words.iter().map(|w| w.as_str().unwrap().to_string());
+            assert_eq!(named.collect::<BTreeSet<_>>(), read, "{key}");
+        }
     }
 
     fn sample(property: &Value) -> Value {
@@ -972,17 +1088,269 @@ mod tests {
                 parsed.is_ok(),
                 "{name}: only the required properties: {parsed:?}"
             );
+            // An argument with fixed words takes exactly the ones it names.
             for (key, property) in &properties {
-                for value in property["enum"].as_array().into_iter().flatten() {
-                    let mut one = full.clone();
-                    one.insert(key.clone(), value.clone());
-                    assert!(
-                        (tool.parses)(&Value::Object(one)).is_ok(),
-                        "{name}: {key} = {value}"
-                    );
-                }
+                let Some(words) = property["enum"].as_array() else {
+                    continue;
+                };
+                let mut one = full.clone();
+                one.insert(key.clone(), json!("?"));
+                let read = match (tool.parses)(&Value::Object(one)) {
+                    Err(e) => expected_words(&e),
+                    Ok(()) => panic!("{name}: {key} takes any text"),
+                };
+                let named = words.iter().map(|w| w.as_str().unwrap().to_string());
+                assert_eq!(named.collect::<BTreeSet<_>>(), read, "{name}: {key}");
             }
         }
+    }
+
+    /// `value` has what `schema` requires and nothing it does not name.
+    fn conforms(value: &Value, schema: &Value, defs: &Value, at: &str) {
+        if let Some(name) = schema["$ref"].as_str() {
+            let name = name.rsplit('/').next().unwrap();
+            return conforms(value, &defs[name], defs, at);
+        }
+        if let Some(any) = schema["anyOf"].as_array() {
+            // `Option<T>`: null, or the one type it holds.
+            if let (Some(some), false) = (any.iter().find(|s| s["type"] != "null"), value.is_null())
+            {
+                conforms(value, some, defs, at);
+            }
+            return;
+        }
+        if let (Value::Array(items), Some(_)) = (value, schema["items"].as_object()) {
+            for (i, item) in items.iter().enumerate() {
+                conforms(item, &schema["items"], defs, &format!("{at}[{i}]"));
+            }
+        }
+        let (Some(object), Some(properties)) =
+            (value.as_object(), schema["properties"].as_object())
+        else {
+            return;
+        };
+        for name in schema["required"].as_array().into_iter().flatten() {
+            let name = name.as_str().unwrap();
+            assert!(object.contains_key(name), "{at} has no {name}");
+        }
+        for (name, inner) in object {
+            let known = properties.get(name);
+            assert!(known.is_some(), "{at}.{name} is not in the schema");
+            conforms(inner, known.unwrap(), defs, &format!("{at}.{name}"));
+        }
+    }
+
+    /// `settings.3mf` in `dir`: a project with settings, which commands can
+    /// use as a template without an installed slicer.
+    fn settings_project(dir: &std::path::Path, cube: slicecraft_domain::mesh::Mesh) {
+        let mut template = slicecraft_formats::orca::Project::default();
+        template.package.scene.objects =
+            vec![slicecraft_domain::scene::Object::from_mesh("Cube", cube)];
+        let settings = json!({
+            "printer_model": "Elegoo Centauri Carbon 2",
+            "printer_settings_id": "Elegoo Centauri Carbon 2 0.4 nozzle",
+            "print_settings_id": "0.20mm Standard @Elegoo CC2 0.4 nozzle",
+            "filament_settings_id": ["Elegoo PLA @ECC2", "Elegoo PLA @ECC2"],
+            "filament_colour": ["#FFFFFF", "#D02020"],
+            "filament_type": ["PLA", "PLA"],
+            "nozzle_diameter": ["0.4"], "wall_loops": "2", "layer_height": "0.2",
+            "enable_support": "0", "support_type": "normal(auto)"
+        });
+        slicecraft_formats::orca::set_config(&mut template, settings.as_object().unwrap()).unwrap();
+        super::Files::DISK
+            .write(
+                dir,
+                template,
+                std::path::Path::new("settings.3mf"),
+                Default::default(),
+            )
+            .unwrap();
+    }
+
+    /// The slicer's window opens a project with the presets' values for every
+    /// setting it does not list as changed, whatever value it holds.
+    #[test]
+    fn a_setting_that_is_set_is_listed_as_changed() {
+        let dir = super::output::ScratchDir::new("listed-settings");
+        let cube = slicecraft_domain::mesh::Mesh::cuboid([0.0; 3], [10.0, 10.0, 4.0]);
+        settings_project(&dir, cube);
+        let tool = tools().iter().find(|t| t.name == "fdm_settings").unwrap();
+        let out = (tool.run)(
+            &json!({"cwd": &*dir, "input": "settings.3mf", "output": "vase.3mf",
+                "set": ["spiral_mode=1", "nozzle_temperature=215"], "supports": "off"}),
+            &super::Files::DISK,
+        )
+        .deliver(super::output::Frontend::Mcp);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        let project = super::Files::DISK
+            .project(&dir, std::path::Path::new("vase.3mf"))
+            .unwrap();
+        let config = slicecraft_formats::orca::config(&project).unwrap().unwrap();
+        let listed: Vec<Vec<&str>> = config["different_settings_to_system"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().split(';').collect())
+            .collect();
+        // The process, two filaments, and the printer.
+        assert_eq!(listed.len(), 4);
+        assert!(listed[0].contains(&"spiral_mode"), "{listed:?}");
+        assert!(listed[1].contains(&"nozzle_temperature"), "{listed:?}");
+        assert!(listed[2].contains(&"nozzle_temperature"), "{listed:?}");
+        assert_eq!(listed[3], [""], "{listed:?}");
+    }
+
+    /// A layer of two dashes that do not touch, as ElegooSlicer writes it.
+    pub(crate) const ONE_LAYER: &str = "M83\n;LAYER_CHANGE\n;Z:0.2\n;HEIGHT:0.2\n;TYPE:Outer wall\n;WIDTH:0.4\nG1 X10 Y10\nG1 X20 Y10 E.4\nG1 X10 Y15\nG1 X20 Y15 E.4\n";
+
+    /// Each tool once, in an order where later calls read what earlier ones
+    /// wrote. A new tool goes here, or on `ELSEWHERE` with its reason.
+    #[test]
+    fn every_tool_runs_and_returns_what_it_declares() {
+        /// Tools a test cannot run by itself: the network, and the installed
+        /// slicer. `library_fetch` and `fdm_slice` have their own tests.
+        const ELSEWHERE: &[&str] = &[
+            "library_search",
+            "library_files",
+            "library_fetch",
+            "fdm_slice",
+        ];
+        let calls: &[(&str, Value)] = &[
+            ("printers_list", json!({})),
+            ("printers_show", json!({"id": "saturn4-ultra-16k"})),
+            (
+                "mesh_info",
+                json!({"input": "cube.stl", "cavities": true, "cavity_resolution": 0.5}),
+            ),
+            ("mesh_size", json!({"input": "cube.stl"})),
+            (
+                "mesh_transform",
+                json!({"input": "cube.stl", "output": "turned.stl", "step": ["rotate=0,0,90", "drop"]}),
+            ),
+            (
+                "mesh_scale",
+                json!({"input": "cube.stl", "output": "small.stl", "scale": "50%"}),
+            ),
+            (
+                "mesh_convert",
+                json!({"input": "cube.stl", "output": "cube.3mf"}),
+            ),
+            (
+                "mesh_render",
+                json!({"input": "cube.stl", "output": "cube.png", "view": "front", "size": 64}),
+            ),
+            ("resin_settings", json!({})),
+            (
+                "resin_islands",
+                json!({"input": "cube.stl", "layer_height": 0.5, "pixel": 0.5}),
+            ),
+            (
+                "resin_supports",
+                json!({"input": "cube.stl", "output": "held.stl", "layer_height": 0.5, "pixel": 0.5}),
+            ),
+            (
+                "resin_project",
+                json!({"input": "cube.stl", "output": "cube.chitubox", "profile": "none", "no_cavity_check": true}),
+            ),
+            (
+                "resin_slice",
+                json!({"input": "small.stl", "output": "cube.goo", "set": ["layer_height=0.1"]}),
+            ),
+            ("resin_info", json!({"input": "cube.goo", "layers": true})),
+            (
+                "resin_layer",
+                json!({"input": "cube.goo", "index": 0, "output": "layer.png", "crop": "auto"}),
+            ),
+            (
+                "resin_preview",
+                json!({"input": "cube.goo", "output": "preview.png", "which": "small"}),
+            ),
+            (
+                "resin_edit",
+                json!({"input": "cube.goo", "output": "longer.goo", "set": ["exposure=3"]}),
+            ),
+            (
+                "fdm_project",
+                json!({"input": ["cube.stl@1"], "output": "made.3mf", "template": "settings.3mf"}),
+            ),
+            (
+                "fdm_settings",
+                json!({"input": "made.3mf", "output": "set.3mf", "set": ["wall_loops=4"], "supports": "tree"}),
+            ),
+            ("fdm_info", json!({"input": "set.3mf", "diff": "made.3mf"})),
+            (
+                "fdm_assign",
+                json!({"input": "set.3mf", "output": "assigned.3mf", "assign": ["0=2"]}),
+            ),
+            (
+                "fdm_edit",
+                json!({"input": "set.3mf", "output": "edited.3mf", "rename": ["0=Block"]}),
+            ),
+            (
+                "fdm_paint",
+                json!({"input": "set.3mf", "output": "painted.3mf", "slot": 2, "facing": "up"}),
+            ),
+            (
+                "fdm_save",
+                json!({"input": "painted.3mf", "output": "saved.3mf"}),
+            ),
+            (
+                "fdm_layer",
+                json!({"input": "layer.gcode", "index": -1, "show": "pieces", "size": 64}),
+            ),
+            ("fdm_islands", json!({"input": "layer.gcode"})),
+            (
+                "fdm_thumbnail",
+                json!({"gcode": "plate.gcode", "model": "cube.stl"}),
+            ),
+            ("library_providers", json!({})),
+            (
+                "script_run",
+                json!({"code": "emit(mesh_size(#{input: \"cube.stl\"}).size[0]);"}),
+            ),
+            ("script_api", json!({})),
+            ("script_reference", json!({"object": "mesh_size"})),
+            ("script_reference", json!({})),
+            ("script_list", json!({})),
+            ("skills_install", json!({"directory": "skills"})),
+        ];
+        let dir = super::output::ScratchDir::new("every-tool");
+        let mut stl = Vec::new();
+        let cube = slicecraft_domain::mesh::Mesh::cuboid([0.0; 3], [10.0, 10.0, 4.0]);
+        slicecraft_formats::stl::write(&cube, &mut stl).unwrap();
+        std::fs::write(dir.join("cube.stl"), stl).unwrap();
+        std::fs::write(
+            dir.join("plate.gcode"),
+            "; HEADER_BLOCK_START\n; HEADER_BLOCK_END\nG28\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("layer.gcode"), ONE_LAYER).unwrap();
+        settings_project(&dir, cube);
+
+        let mut ran = BTreeSet::new();
+        for (name, args) in calls {
+            let tool = tools().iter().find(|t| t.name == *name).unwrap();
+            ran.insert(*name);
+            let mut args = args.as_object().unwrap().clone();
+            args.insert("cwd".into(), json!(&*dir));
+            if (tool.fields)().contains(&"format") {
+                args.insert("format".into(), json!("json"));
+            }
+            let out = (tool.run)(&Value::Object(args), &super::Files::DISK)
+                .deliver(super::output::Frontend::Mcp);
+            assert_eq!(out.code, 0, "{name}: {}{}", out.stdout, out.stderr);
+            if let super::Returns::Data(schema) | super::Returns::Pictured(schema) = tool.returns {
+                let value: Value = serde_json::from_str(&out.stdout)
+                    .unwrap_or_else(|e| panic!("{name}: {e}\n{}", out.stdout));
+                let mut generator = super::results_schema();
+                let schema = schema(&mut generator).to_value();
+                let defs = Value::Object(generator.take_definitions(true));
+                conforms(&value, &schema, &defs, name);
+            }
+        }
+        let all: BTreeSet<&str> = tools().iter().map(|t| t.name).collect();
+        let covered: BTreeSet<&str> = ran.into_iter().chain(ELSEWHERE.iter().copied()).collect();
+        assert_eq!(covered, all, "tools with no call here");
     }
 
     #[test]

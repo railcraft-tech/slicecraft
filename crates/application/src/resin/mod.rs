@@ -3,13 +3,12 @@
 
 pub mod cavities;
 pub mod islands;
-mod layers;
+pub mod layers;
 mod pipeline;
 pub mod project;
 mod rewrite;
 mod slice;
 pub mod supports;
 
-pub use pipeline::{run as run_pipeline, Progress};
 pub use rewrite::{rewrite, RewriteRequest};
 pub use slice::{slice, SliceRequest};

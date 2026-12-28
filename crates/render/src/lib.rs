@@ -5,9 +5,11 @@
 
 mod layer_png;
 mod shade;
+mod strokes;
 
 pub use layer_png::{LayerPng, LayerPngOptions};
 pub use shade::{downscale, draw_grid, render, render_items, Item, SoftwareRenderer, View};
+pub use strokes::draw_strokes;
 
 /// `mesh` with one colour per triangle.
 pub fn render_colored(

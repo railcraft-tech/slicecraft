@@ -7,11 +7,11 @@
 //! where an op touches it). Ops run over the triangles their region can
 //! reach, in parallel; at the end only touched parts get new paint codes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{bail, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use slicecraft_domain::fdm::paint::{
     leaf_code, paint_over, Brush, Coverage, PaintTree, Region, MAX_STATE,
 };
@@ -20,12 +20,13 @@ use slicecraft_domain::fdm::region::{
 };
 use slicecraft_domain::fdm::surface;
 use slicecraft_domain::geometry::{cross, dot, length, sub, widen, Bounds, Transform, Vec3};
-use slicecraft_domain::mesh::Mesh;
+use slicecraft_domain::mesh::{topology, Mesh};
 use slicecraft_domain::scene::{Painted, Scene};
 use slicecraft_domain::view::{View, ViewFrame};
 
 /// Which way triangles face.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Facing {
     #[default]
     Any,
@@ -35,16 +36,6 @@ pub enum Facing {
 }
 
 impl Facing {
-    pub fn parse(text: &str) -> Result<Self> {
-        Ok(match text {
-            "any" => Self::Any,
-            "up" => Self::Up,
-            "down" => Self::Down,
-            "side" => Self::Side,
-            other => bail!("facing '{other}': use up, down, side, or any"),
-        })
-    }
-
     fn accepts(self, normal_z: f64) -> bool {
         match self {
             Self::Any => true,
@@ -498,20 +489,20 @@ impl PartWork {
     fn normals(&self) -> &[Vec3] {
         self.derived.normals.get_or_init(|| {
             (0..self.triangles.triangles.len())
-                .map(|t| surface::normal(&self.corners(t)))
+                .map(|t| topology::normal(&self.corners(t)))
                 .collect()
         })
     }
 
     fn neighbours(&self) -> &[[u32; 3]] {
         self.derived.neighbours.get_or_init(|| {
-            surface::edge_neighbours(&self.triangles.triangles, self.triangles.vertices.len())
+            topology::edge_neighbours(&self.triangles.triangles, self.triangles.vertices.len())
         })
     }
 
     fn shells(&self) -> &(Vec<u32>, usize) {
         self.derived.shells.get_or_init(|| {
-            surface::shells(&self.triangles.triangles, self.triangles.vertices.len())
+            topology::shells(&self.triangles.triangles, self.triangles.vertices.len())
         })
     }
 
@@ -639,15 +630,34 @@ impl Work {
             .collect()
     }
 
-    /// The triangle nearest `point` among `targets`: (part work, triangle).
+    /// The triangle nearest `point` among `targets`: (part work, triangle);
+    /// of several as near (they share the edge or corner), the first.
     fn nearest(&self, targets: &[usize], point: Vec3) -> Option<(usize, usize)> {
         let mut best: Option<(f64, usize, usize)> = None;
         for &w in targets {
             let p = &self.parts[w];
-            for t in 0..p.triangles.triangles.len() {
-                let d = slicecraft_domain::geometry::point_triangle_distance(point, &p.corners(t));
-                if best.is_none_or(|(b, _, _)| d < b) {
-                    best = Some((d, w, t));
+            let grid = p.grid();
+            let away: Vec<f64> = grid
+                .cells
+                .iter()
+                .map(|(b, _, _)| b.distance(point))
+                .collect();
+            let closest = (0..away.len()).min_by(|&a, &b| away[a].total_cmp(&away[b]));
+            // The closest cell first: its triangles rule nearly every other
+            // cell out.
+            for c in closest.into_iter().chain(0..away.len()) {
+                // A little slack, for rounding.
+                if best.is_some_and(|(b, _, _)| away[c] > b + 1e-9) {
+                    continue;
+                }
+                let (_, s, e) = grid.cells[c];
+                for &t in &grid.order[s as usize..e as usize] {
+                    let t = t as usize;
+                    let d =
+                        slicecraft_domain::geometry::point_triangle_distance(point, &p.corners(t));
+                    if best.is_none_or(|b| (d, w, t) < b) {
+                        best = Some((d, w, t));
+                    }
                 }
             }
         }
@@ -955,9 +965,9 @@ fn run_op(work: &mut Work, op: &OpSpec, index: usize) -> Result<OpReport> {
                 let neighbours = part.neighbours();
                 let border = |t: usize, inside: bool| {
                     (states[t] == *slot) == inside
-                        && neighbours[t]
-                            .iter()
-                            .any(|&m| m != surface::NONE && (states[m as usize] == *slot) != inside)
+                        && neighbours[t].iter().any(|&m| {
+                            m != topology::NONE && (states[m as usize] == *slot) != inside
+                        })
                 };
                 let over = mask(select);
                 let changes = if grow {
@@ -1118,7 +1128,7 @@ fn paint_op(
             let mut kept = 0;
             for &t in chunk {
                 let p = part.corners(t as usize);
-                let n = surface::normal(&p);
+                let n = topology::normal(&p);
                 if n == [0.0; 3] || !select.facing.accepts(n[2]) {
                     continue;
                 }
@@ -1302,7 +1312,7 @@ pub fn paint_summary(scene: &Scene) -> Vec<SlotSummary> {
             while let Some(t) = stack.pop() {
                 area += part.area(t as usize);
                 for &m in &neighbours[t as usize] {
-                    if m != surface::NONE && !seen[m as usize] && states[m as usize] == s {
+                    if m != topology::NONE && !seen[m as usize] && states[m as usize] == s {
                         seen[m as usize] = true;
                         stack.push(m);
                     }
@@ -1321,6 +1331,56 @@ pub fn paint_summary(scene: &Scene) -> Vec<SlotSummary> {
         }
     }
     out
+}
+
+/// Painted triangles of a scene, split pieces counted one by one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PaintCounts {
+    /// `(slot, triangles)`, by slot.
+    pub slots: Vec<(u32, usize)>,
+    /// `(kind, triangles)` of support and seam paint, for example
+    /// `supports enforce`.
+    pub other: Vec<(String, usize)>,
+}
+
+/// Count the colour, support, and seam paint of a scene.
+pub fn paint_counts(scene: &Scene) -> PaintCounts {
+    let states = |code: &str| {
+        let mut states = Vec::new();
+        if let Ok(tree) = PaintTree::decode(code) {
+            tree.states(&mut states);
+        }
+        states
+    };
+    let mut slots: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut other: BTreeMap<String, usize> = BTreeMap::new();
+    for part in scene.objects.iter().flat_map(|o| &o.parts) {
+        for slot in part.paint.iter().flat_map(|(_, code)| states(code)) {
+            if slot > 0 {
+                *slots.entry(slot).or_default() += 1;
+            }
+        }
+        for (name, list) in &part.other_paint {
+            let Some(layer) = [Layer::Supports, Layer::Seam]
+                .into_iter()
+                .find(|l| l.attribute() == Some(name))
+            else {
+                continue;
+            };
+            for state in list.iter().flat_map(|(_, code)| states(code)) {
+                let what = match state {
+                    ENFORCE => "enforce",
+                    BLOCK => "block",
+                    _ => continue,
+                };
+                *other.entry(format!("{} {what}", layer.name())).or_default() += 1;
+            }
+        }
+    }
+    PaintCounts {
+        slots: slots.into_iter().collect(),
+        other: other.into_iter().collect(),
+    }
 }
 
 #[cfg(test)]
@@ -1350,6 +1410,41 @@ mod tests {
             objects: vec![o],
             ..Scene::default()
         }
+    }
+
+    #[test]
+    fn the_nearest_triangle_is_the_one_a_full_search_finds() {
+        let mut scene = cube();
+        let ball = Mesh::cylinder([5.0, 5.0], 9.0, 0.0, 30.0, 600);
+        scene.objects.push(Object::from_mesh("round", ball));
+        let cache = PaintCache::default();
+        let work = Work::new(&scene, 1, &cache, Layer::Color);
+        let targets = [0, 1];
+        let full = |p: Vec3| {
+            let mut best = (f64::INFINITY, 0, 0);
+            for w in targets {
+                for t in 0..work.parts[w].triangles.triangles.len() {
+                    let d = slicecraft_domain::geometry::point_triangle_distance(
+                        p,
+                        &work.parts[w].corners(t),
+                    );
+                    if d < best.0 {
+                        best = (d, w, t);
+                    }
+                }
+            }
+            (best.1, best.2)
+        };
+        for i in 0..200 {
+            let f = f64::from(i);
+            let p = [
+                (f * 37.7) % 160.0 - 120.0,
+                (f * 11.3) % 60.0 - 20.0,
+                (f * 5.9) % 50.0 - 10.0,
+            ];
+            assert_eq!(work.nearest(&targets, p), Some(full(p)), "{p:?}");
+        }
+        assert_eq!(work.nearest(&[], [0.0; 3]), None);
     }
 
     #[test]

@@ -11,7 +11,8 @@ use url::Url;
 
 use crate::http::{bearer, Call, Http};
 use crate::{
-    float, id_text, items, leading_digits, number, segment_after, shorten, text, Provider, Spec,
+    float, id_text, items, leading_digits, number, segment_after, shorten, text, texts, Provider,
+    Spec,
 };
 
 pub(crate) const SPEC: Spec = Spec {
@@ -133,9 +134,7 @@ impl Provider for PrintStash {
         Ok(RemoteModel {
             summary: summary(http, &model),
             description: text(&model, "/description").and_then(|d| shorten(&d)),
-            tags: items(&model, "/tags")
-                .filter_map(|t| t.as_str().map(str::to_string))
-                .collect(),
+            tags: texts(&model, "/tags").collect(),
             files,
             ..Default::default()
         })

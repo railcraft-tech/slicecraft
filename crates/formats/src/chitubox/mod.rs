@@ -39,7 +39,7 @@ use slicecraft_domain::resin::project::{PieceKind, ProjectModel, ResinProject, S
 use slicecraft_domain::resin::Preview;
 
 use crate::bytes::{In, Order, Out};
-use crate::mesh_file::{create_parent, temp_beside};
+use crate::mesh_file::Pending;
 use crate::resin::preview::{from_rgb15_rle, rgb15_rle};
 
 pub const MAGIC: u32 = 0xAB23_1243;
@@ -276,22 +276,13 @@ pub fn write_to(project: &ResinProject, picture: &Preview, w: &mut impl Write) -
 
 /// Write `project` to `path`, beside it first and renamed into place.
 pub fn write(project: &ResinProject, picture: &Preview, path: &Path) -> Result<u64> {
-    create_parent(path)?;
-    let temp = temp_beside(path);
-    let result = (|| {
-        let file =
-            File::create(&temp).with_context(|| format!("cannot write {}", path.display()))?;
-        let mut w = BufWriter::with_capacity(1 << 20, file);
-        let n = write_to(project, picture, &mut w)?;
-        w.flush()?;
-        drop(w);
-        std::fs::rename(&temp, path).with_context(|| format!("cannot write {}", path.display()))?;
-        Ok(n)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
+    let (pending, file) = Pending::create(path)?;
+    let mut w = BufWriter::with_capacity(1 << 20, file);
+    let n = write_to(project, picture, &mut w)?;
+    w.flush()?;
+    drop(w);
+    pending.commit()?;
+    Ok(n)
 }
 
 /// Reads fixed blocks and soups at offsets, checked against the length.

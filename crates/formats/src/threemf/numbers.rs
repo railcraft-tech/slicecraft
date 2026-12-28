@@ -230,7 +230,7 @@ mod tests {
     #[test]
     #[ignore]
     fn every_f32_prints_as_display_does() {
-        let threads = crate::parallel::threads() as u64;
+        let threads = slicecraft_application::parallel::threads() as u64;
         let span = (1u64 << 32) / threads + 1;
         std::thread::scope(|s| {
             for t in 0..threads {

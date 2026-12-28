@@ -12,24 +12,28 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Result};
 use slicecraft_domain::resin::LayerStats;
 
-/// Called on the writing thread after each layer: (written, total).
-pub type Progress<'a> = &'a (dyn Fn(u32, u32) + Sync);
+use crate::task::Task;
 
 /// Make `count` layers with `make` on `threads` workers, and hand them to
 /// `write` in index order. `prepare` runs on the producer thread, in order,
-/// and its result goes to `make`; it is where sequential state lives.
-pub fn run<P, M, W, T>(
+/// and its result goes to `make`; it is where sequential state lives. Each
+/// worker keeps one `state()` for its layers: buffers worth reusing.
+///
+/// `what` names the work in the progress `task` hears. A stopped task ends
+/// the run with an error before the next layer is written.
+pub fn run<S, P, M, W, T>(
     count: u32,
     threads: usize,
+    (task, what): (&Task, &str),
+    state: impl Fn() -> S + Sync,
     mut prepare: P,
     make: M,
     mut write: W,
-    progress: Progress<'_>,
 ) -> Result<()>
 where
     T: Send,
     P: FnMut(u32) -> T + Send,
-    M: Fn(u32, T) -> Result<(Vec<u8>, LayerStats)> + Sync,
+    M: Fn(&mut S, u32, T) -> Result<(Vec<u8>, LayerStats)> + Sync,
     W: FnMut(u32, Vec<u8>, LayerStats) -> Result<()>,
 {
     let threads = threads.max(1);
@@ -56,22 +60,24 @@ where
         for _ in 0..threads {
             let work_rx: Arc<Mutex<Receiver<(u32, T)>>> = Arc::clone(&work_rx);
             let done_tx = done_tx.clone();
-            let make = &make;
-            scope.spawn(move || loop {
-                let next = work_rx
-                    .lock()
-                    .map_err(|_| ())
-                    .and_then(|rx| rx.recv().map_err(|_| ()));
-                let Ok((index, job)) = next else { return };
-                // A panic must reach the writer as an error: it waits for this
-                // layer, and would wait for ever.
-                let made =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(index, job)))
-                        .unwrap_or_else(|_| {
-                            Err(anyhow!("layer {index}: the slicing worker crashed"))
-                        });
-                if done_tx.send((index, made)).is_err() {
-                    return;
+            let (make, state) = (&make, &state);
+            scope.spawn(move || {
+                let mut own = state();
+                loop {
+                    let next = work_rx
+                        .lock()
+                        .map_err(|_| ())
+                        .and_then(|rx| rx.recv().map_err(|_| ()));
+                    let Ok((index, job)) = next else { return };
+                    // A panic must reach the writer as an error: it waits for
+                    // this layer, and would wait for ever.
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        make(&mut own, index, job)
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow!("layer {index}: the slicing worker crashed")));
+                    if done_tx.send((index, made)).is_err() {
+                        return;
+                    }
                 }
             });
         }
@@ -82,11 +88,12 @@ where
             let (index, result) = done_rx
                 .recv()
                 .map_err(|_| anyhow!("a slicing worker stopped"))?;
+            task.check()?;
             pending.insert(index, result?);
             while let Some((data, stats)) = pending.remove(&next) {
                 write(next, data, stats)?;
                 next += 1;
-                progress(next, count);
+                task.layers(what, next, count);
                 // A closed ticket channel only means the producer is done.
                 let _ = ticket_tx.send(());
             }
@@ -105,8 +112,10 @@ mod tests {
         run(
             200,
             8,
+            (&Task::FREE, "making"),
+            || (),
             |i| i * 2,
-            |i, doubled| {
+            |(), i, doubled| {
                 if i % 7 == 0 {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
@@ -117,7 +126,6 @@ mod tests {
                 seen.push(i);
                 Ok(())
             },
-            &|_, _| {},
         )
         .unwrap();
         assert_eq!(seen, (0..200).collect::<Vec<_>>());
@@ -128,15 +136,16 @@ mod tests {
         let result = run(
             50,
             4,
+            (&Task::FREE, "making"),
+            || (),
             |_| (),
-            |i, ()| {
+            |(), i, ()| {
                 if i == 5 {
                     panic!("boom");
                 }
                 Ok((Vec::new(), LayerStats::default()))
             },
             |_, _, _| Ok(()),
-            &|_, _| {},
         );
         assert!(result.unwrap_err().to_string().contains("layer 5"));
     }
@@ -146,8 +155,10 @@ mod tests {
         let result = run(
             100,
             4,
+            (&Task::FREE, "making"),
+            || (),
             |_| (),
-            |i, ()| {
+            |(), i, ()| {
                 if i == 50 {
                     Err(anyhow!("boom"))
                 } else {
@@ -155,8 +166,39 @@ mod tests {
                 }
             },
             |_, _, _| Ok(()),
-            &|_, _| {},
         );
         assert_eq!(result.unwrap_err().to_string(), "boom");
+    }
+
+    #[test]
+    fn a_cancelled_task_stops_the_run_and_progress_counts_written_layers() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let heard = Arc::new(AtomicU32::new(0));
+        let (to, seen) = (Arc::clone(&heard), Arc::clone(&heard));
+        let task = Task::default()
+            .heard_by(Arc::new(move |p| {
+                if let crate::task::Progress::Layers { done, .. } = p {
+                    to.store(done, Ordering::Relaxed);
+                }
+            }))
+            .cancelled_by(Arc::new(move || seen.load(Ordering::Relaxed) >= 10));
+        let mut written = 0;
+        let result = run(
+            1000,
+            4,
+            (&task, "making"),
+            || (),
+            |_| (),
+            |(), _, ()| Ok((Vec::new(), LayerStats::default())),
+            |_, _, _| {
+                written += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "stopped: the caller cancelled it"
+        );
+        assert!((10..1000).contains(&written), "{written}");
     }
 }

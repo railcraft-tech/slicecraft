@@ -2,9 +2,13 @@
 //! BambuStudio, and ElegooSlicer keep a project's printer, process, and
 //! filament settings in. Every per-filament key holds one entry per slot.
 
-use serde::Serialize;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use slicecraft_domain::fdm::flush::flush_volume;
 use slicecraft_domain::fdm::{Color, Filament};
+
+use super::changes::{owner_by_name, Owner};
 
 /// A project config, or a flattened preset.
 pub type Config = Map<String, Value>;
@@ -57,12 +61,14 @@ const PER_FILAMENT: &[&str] = &[
     "chamber_temperature",
     "activate_air_filtration_during_print",
     "activate_air_filtration_on_completion",
+    "activate_chamber_temp_control",
     "adaptive_pressure_advance",
     "adaptive_pressure_advance_bridges",
     "adaptive_pressure_advance_model",
     "adaptive_pressure_advance_overhangs",
     "long_retractions_when_ec",
     "retraction_distances_when_ec",
+    "pellet_flow_coefficient",
     "volumetric_speed_coefficients",
 ];
 
@@ -81,6 +87,9 @@ const NOT_PER_FILAMENT: &[&str] = &[
     "inherits_group",
     "wipe_tower_x",
     "wipe_tower_y",
+    "start_end_points",
+    "print_extruder_id",
+    "print_extruder_variant",
 ];
 
 /// Keys of a preset file that describe the file, not a setting.
@@ -103,6 +112,29 @@ const PRESET_ONLY: &[&str] = &[
     "updated_time",
 ];
 
+/// The build plates the slicer knows, as `curr_bed_type` names them, in the
+/// order a preset's `default_bed_type` numbers them from 1.
+pub const BED_TYPES: [&str; 6] = [
+    "Cool Plate",
+    "Engineering Plate",
+    "High Temp Plate",
+    "Textured PEI Plate",
+    "Textured Cool Plate",
+    "Supertack Plate",
+];
+
+/// The plate a flattened printer preset comes with, when it names one.
+pub fn default_bed_type(machine: &Config) -> Option<&'static str> {
+    let named = text(machine.get("default_bed_type")?);
+    match named.trim().parse::<usize>() {
+        Ok(n) => BED_TYPES.get(n.checked_sub(1)?).copied(),
+        Err(_) => BED_TYPES
+            .iter()
+            .find(|b| b.eq_ignore_ascii_case(named.trim()))
+            .copied(),
+    }
+}
+
 /// Whether `key` holds one entry per filament slot.
 pub fn is_per_filament(key: &str) -> bool {
     (key.starts_with("filament_") && key != "filament_map_mode") || PER_FILAMENT.contains(&key)
@@ -118,7 +150,7 @@ pub fn slot_count(config: &Config) -> usize {
         .unwrap_or(0)
 }
 
-fn strings(config: &Config, key: &str) -> Vec<String> {
+pub(super) fn strings(config: &Config, key: &str) -> Vec<String> {
     match config.get(key) {
         Some(Value::Array(a)) => a
             .iter()
@@ -163,8 +195,10 @@ fn first(v: &Value) -> Value {
 /// `filaments`; a material that differs from the slot's preset is a warning.
 ///
 /// `known` lists more per-filament keys, the keys of a filament preset of
-/// the installed slicer. A list as long as the old slot count, when there
-/// were several slots, is taken as per filament too.
+/// the installed slicer. Without one, a list as long as the old slot count,
+/// when there were several slots, is taken as per filament too, unless its
+/// name says it is the printer's: those have two entries of their own, for
+/// the normal and the silent mode.
 pub fn set_filaments(
     config: &mut Config,
     filaments: &[Filament],
@@ -176,13 +210,17 @@ pub fn set_filaments(
     let old = slot_count(config).max(1);
     let old_types = strings(config, "filament_type");
     let old_presets = strings(config, "filament_settings_id");
+    let old_colours = strings(config, "filament_colour");
     let keys: Vec<String> = config
         .iter()
         .filter(|(k, v)| {
             !NOT_PER_FILAMENT.contains(&k.as_str())
                 && (is_per_filament(k)
                     || known.contains(k)
-                    || (old > 1 && v.as_array().is_some_and(|a| a.len() == old)))
+                    || (known.is_empty()
+                        && old > 1
+                        && v.as_array().is_some_and(|a| a.len() == old)
+                        && owner_by_name(k) != Owner::Printer))
         })
         .map(|(k, _)| k.clone())
         .collect();
@@ -284,7 +322,7 @@ pub fn set_filaments(
         );
     }
     config.insert("filament_settings_id".into(), list(preset_names));
-    set_flush(config, old, n);
+    set_flush(config, &old_colours, filaments);
     for key in ["different_settings_to_system", "inherits_group"] {
         if let Some(Value::Array(v)) = config.get_mut(key) {
             if v.len() >= 2 {
@@ -314,20 +352,37 @@ fn set_at(config: &mut Config, key: &str, i: usize, n: usize, value: Value) {
     }
 }
 
-/// Purge volumes for `n` slots: the old matrix where it reaches, 280 mm³
-/// elsewhere, 0 on the diagonal.
-fn set_flush(config: &mut Config, old: usize, n: usize) {
-    let matrix: Vec<String> = strings(config, "flush_volumes_matrix");
+/// The volume a change purged in every matrix slicecraft wrote before it
+/// worked volumes out from the colours.
+const OLD_FLUSH: &str = "280";
+
+/// Purge volumes for `filaments`, worked out from their colours as the
+/// slicer's window does. A volume between two slots whose colours stay as in
+/// `old_colours` is kept: the user may have tuned it.
+fn set_flush(config: &mut Config, old_colours: &[String], filaments: &[Filament]) {
+    let matrix = strings(config, "flush_volumes_matrix");
+    let old = old_colours.len();
+    let tuned =
+        matrix.len() == old * old && matrix.iter().any(|v| v != "0" && v.as_str() != OLD_FLUSH);
+    let same = |i: usize| {
+        old_colours
+            .get(i)
+            .and_then(|c| Color::parse(c).ok())
+            .is_some_and(|c| c == filaments[i].color)
+    };
+    let nozzle_volume = strings(config, "nozzle_volume")
+        .first()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
+    let n = filaments.len();
     let mut flush = Vec::with_capacity(n * n);
     for r in 0..n {
         for c in 0..n {
-            let kept = (r < old && c < old && matrix.len() == old * old)
-                .then(|| matrix[r * old + c].clone());
-            flush.push(json!(kept.unwrap_or_else(|| if r == c {
-                "0".into()
+            flush.push(json!(if tuned && same(r) && same(c) {
+                matrix[r * old + c].clone()
             } else {
-                "280".into()
-            })));
+                flush_volume(filaments[r].color, filaments[c].color, nozzle_volume).to_string()
+            }));
         }
     }
     config.insert("flush_volumes_matrix".into(), Value::Array(flush));
@@ -335,6 +390,106 @@ fn set_flush(config: &mut Config, old: usize, n: usize) {
         "flush_volumes_vector".into(),
         Value::Array(vec![json!("140"); n * 2]),
     );
+}
+
+/// How the slicer makes supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SupportKind {
+    Off,
+    /// Under every overhang.
+    Normal,
+    Tree,
+    /// Only where support paint or an enforcer part asks for them.
+    NormalManual,
+    TreeManual,
+}
+
+/// Support settings in slicecraft's words.
+#[derive(Debug, Clone, Default)]
+pub struct SupportChoice {
+    pub kind: Option<SupportKind>,
+    /// Supports for overhangs flatter than this many degrees.
+    pub angle: Option<f64>,
+    pub on_plate_only: Option<bool>,
+    /// The slot supports print with; 0 is the object's own.
+    pub slot: Option<u32>,
+    /// The slot of the layers that touch the model.
+    pub interface_slot: Option<u32>,
+}
+
+impl SupportChoice {
+    /// The slicer settings this stands for, on a printer with `slots` slots.
+    pub fn settings(&self, slots: u32) -> Result<Vec<(&'static str, String)>> {
+        let mut out: Vec<(&'static str, String)> = Vec::new();
+        if let Some(kind) = self.kind {
+            let made = match kind {
+                SupportKind::Off => None,
+                SupportKind::Normal => Some("normal(auto)"),
+                SupportKind::Tree => Some("tree(auto)"),
+                SupportKind::NormalManual => Some("normal(manual)"),
+                SupportKind::TreeManual => Some("tree(manual)"),
+            };
+            out.push(("enable_support", u8::from(made.is_some()).to_string()));
+            if let Some(made) = made {
+                out.push(("support_type", made.into()));
+            }
+        }
+        if let Some(a) = self.angle {
+            if !(0.0..=90.0).contains(&a) {
+                bail!("support_angle {a}: give 0 to 90 degrees");
+            }
+            out.push(("support_threshold_angle", a.round().to_string()));
+        }
+        if let Some(only) = self.on_plate_only {
+            out.push(("support_on_build_plate_only", u8::from(only).to_string()));
+        }
+        for (key, slot) in [
+            ("support_filament", self.slot),
+            ("support_interface_filament", self.interface_slot),
+        ] {
+            if let Some(slot) = slot {
+                if slot > slots {
+                    bail!("{key}: slot {slot} is outside 0..{slots}");
+                }
+                out.push((key, slot.to_string()));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// `KEY=VALUE`.
+pub fn parse_pair(pair: &str) -> Result<(&str, &str)> {
+    let (key, value) = pair
+        .split_once('=')
+        .with_context(|| format!("'{pair}' is not KEY=VALUE"))?;
+    Ok((key.trim(), value.trim()))
+}
+
+/// Set `key`. A list keeps its form: comma-separated values, or one value
+/// for every entry. Returns a warning when the config had no such key.
+pub fn set(config: &mut Config, key: &str, value: &str) -> Option<String> {
+    let warning = (!config.contains_key(key))
+        .then(|| format!("'{key}' was not in the project's settings; check the slicer knows it"));
+    // How many values the setting holds, when it is a list.
+    let length = match config.get(key) {
+        Some(Value::Array(old)) => Some(old.len()),
+        None if is_per_filament(key) => Some(slot_count(config)),
+        _ => None,
+    };
+    let new = match length {
+        Some(length) => {
+            let parts: Vec<Value> = value.split(',').map(|p| json!(p.trim())).collect();
+            Value::Array(match parts.as_slice() {
+                [one] => vec![one.clone(); length.max(1)],
+                _ => parts,
+            })
+        }
+        None => json!(value),
+    };
+    config.insert(key.to_string(), new);
+    warning
 }
 
 /// One setting worth showing, with its value as text.
@@ -455,6 +610,26 @@ mod tests {
     }
 
     #[test]
+    fn a_new_slot_leaves_the_printers_two_entry_lists_alone() {
+        let two = [
+            filament(1, "PLA", "#000000", None),
+            filament(2, "PLA", "#FFFFFF", None),
+        ];
+        let three = [two.as_slice(), &[filament(3, "PLA", "#FF0000", None)]].concat();
+        // With a slicer's list of filament settings, and without.
+        for known in [vec!["nozzle_temperature".to_string()], Vec::new()] {
+            let mut c = template();
+            let _ = set_filaments(&mut c, &two, &|_| None, &known);
+            c.insert("machine_max_speed_x".into(), json!(["500", "200"]));
+            c.insert("start_end_points".into(), json!(["30x-3", "54x245"]));
+            let _ = set_filaments(&mut c, &three, &|_| None, &known);
+            assert_eq!(strings(&c, "machine_max_speed_x"), ["500", "200"]);
+            assert_eq!(strings(&c, "start_end_points"), ["30x-3", "54x245"]);
+            assert_eq!(strings(&c, "nozzle_temperature").len(), 3);
+        }
+    }
+
+    #[test]
     fn fewer_slots_shrink_every_per_slot_list() {
         let mut c = template();
         c.insert("filament_self_index".into(), json!(["1", "2", "3", "4"]));
@@ -468,8 +643,10 @@ mod tests {
             filament(1, "PLA", "#000000", None),
             filament(2, "PLA", "#FFFFFF", None),
         ];
+        let mut without = c.clone();
+        let _ = set_filaments(&mut without, &f, &|_| None, &[]);
+        assert_eq!(strings(&without, "unknown_per_slot"), vec!["a", "b"]);
         let _ = set_filaments(&mut c, &f, &|_| None, &["from_preset".to_string()]);
-        assert_eq!(strings(&c, "unknown_per_slot"), vec!["a", "b"]);
         assert_eq!(strings(&c, "filament_self_index"), vec!["1", "2"]);
         assert_eq!(strings(&c, "printable_area").len(), 4);
         assert_eq!(strings(&c, "from_preset"), vec!["x", "x"]);
@@ -496,7 +673,13 @@ mod tests {
             vec!["210", "215", "220", "225"]
         );
         assert_eq!(strings(&c, "filament_colour")[3], "#D02020");
-        assert_eq!(strings(&c, "flush_volumes_matrix")[1], "1");
+        // New colours, new purge volumes: from black to white the most.
+        let flush: Vec<u32> = strings(&c, "flush_volumes_matrix")
+            .iter()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert_eq!(flush[0], 0);
+        assert!(flush[1] > 400 && flush[1] > flush[4], "{flush:?}");
         assert_eq!(strings(&c, "nozzle_diameter"), vec!["0.4"]);
     }
 
@@ -539,6 +722,88 @@ mod tests {
             strings(&c, "inherits_group"),
             vec!["process", "f1", "f2", "", "f4", "f1", "printer"]
         );
+    }
+
+    #[test]
+    fn purge_volumes_stay_only_between_unchanged_colours_someone_tuned() {
+        let mut c = template();
+        c.insert("nozzle_volume".into(), json!(["107"]));
+        let mut f = filaments_of(&c);
+        f[3].color = Color([255, 255, 255]);
+        let _ = set_filaments(&mut c, &f, &|_| None, &[]);
+        let flush = strings(&c, "flush_volumes_matrix");
+        assert_eq!(flush[1..3], ["1", "2"], "kept: {flush:?}");
+        assert_eq!(flush[3], "667", "black to white, worked out");
+        assert_eq!(flush[7], "0", "white to white");
+        // The one volume slicecraft used to write is not a choice.
+        c.insert(
+            "flush_volumes_matrix".into(),
+            json!((0..16)
+                .map(|i| if i % 5 == 0 { "0" } else { OLD_FLUSH })
+                .collect::<Vec<_>>()),
+        );
+        let _ = set_filaments(&mut c, &f, &|_| None, &[]);
+        assert_eq!(strings(&c, "flush_volumes_matrix")[1], "667");
+    }
+
+    #[test]
+    fn support_words_stand_for_slicer_settings() {
+        let choice = SupportChoice {
+            kind: Some(SupportKind::TreeManual),
+            angle: Some(35.4),
+            on_plate_only: Some(true),
+            slot: Some(0),
+            interface_slot: Some(4),
+        };
+        assert_eq!(
+            choice.settings(4).unwrap(),
+            [
+                ("enable_support", "1".to_string()),
+                ("support_type", "tree(manual)".into()),
+                ("support_threshold_angle", "35".into()),
+                ("support_on_build_plate_only", "1".into()),
+                ("support_filament", "0".into()),
+                ("support_interface_filament", "4".into()),
+            ]
+        );
+        assert!(choice.settings(3).unwrap_err().to_string().contains("0..3"));
+        let off = SupportChoice {
+            kind: Some(SupportKind::Off),
+            ..SupportChoice::default()
+        };
+        assert_eq!(off.settings(4).unwrap(), [("enable_support", "0".into())]);
+        let steep = SupportChoice {
+            angle: Some(91.0),
+            ..SupportChoice::default()
+        };
+        assert!(steep.settings(4).is_err());
+    }
+
+    #[test]
+    fn a_setting_keeps_the_form_it_has() {
+        let mut c = template();
+        assert_eq!(set(&mut c, "nozzle_temperature", "230"), None);
+        assert_eq!(strings(&c, "nozzle_temperature"), ["230"; 4]);
+        set(&mut c, "nozzle_temperature", "1, 2,3,4");
+        assert_eq!(strings(&c, "nozzle_temperature"), ["1", "2", "3", "4"]);
+        let w = set(&mut c, "wall_loops", "3").unwrap();
+        assert!(w.contains("'wall_loops' was not"), "{w}");
+        assert_eq!(c["wall_loops"], "3");
+        assert_eq!(parse_pair(" a = b=c ").unwrap(), ("a", "b=c"));
+        assert!(parse_pair("a").is_err());
+    }
+
+    #[test]
+    fn a_printers_default_plate_is_a_number_or_a_name() {
+        let with = |v: &str| {
+            let mut m = Config::new();
+            m.insert("default_bed_type".into(), json!(v));
+            default_bed_type(&m)
+        };
+        assert_eq!(with("4"), Some("Textured PEI Plate"));
+        assert_eq!(with("Cool Plate"), Some("Cool Plate"));
+        assert_eq!((with("0"), with("9"), with("")), (None, None, None));
+        assert_eq!(default_bed_type(&Config::new()), None);
     }
 
     #[test]

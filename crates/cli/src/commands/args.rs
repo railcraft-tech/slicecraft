@@ -1,7 +1,31 @@
 //! Argument pieces shared by several commands.
 
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::ValueEnum;
+use serde::de::{value::Error as WordError, DeserializeOwned, IntoDeserializer};
 use serde::Deserialize;
+
+/// The words of arguments that take one of a few, for clap ([`one_of`]) and
+/// for the MCP schemas. `every_tool_schema_matches_its_argument_struct`
+/// checks that each list is exactly what its type reads.
+pub const VIEWS: &[&str] = &["iso", "top", "bottom", "front", "back", "left", "right"];
+pub const FACINGS: &[&str] = &["any", "up", "down", "side"];
+pub const PIVOTS: &[&str] = &["bottom", "center"];
+pub const FRAMES: &[&str] = &["object", "plate"];
+pub const COMPRESSIONS: &[&str] = &["normal", "fast", "stored"];
+pub const SUPPORT_KINDS: &[&str] = &["off", "normal", "tree", "normal-manual", "tree-manual"];
+pub const RESIN_SUPPORTS: &[&str] = &["none", "light", "medium", "heavy"];
+pub const RESIN_PRESETS: &[&str] = &["light", "medium", "heavy"];
+
+/// A clap parser for one of `words`, read as serde reads them from MCP and
+/// scripts, so every front end takes the same ones and `--help` lists them.
+pub fn one_of<T>(words: &'static [&'static str]) -> impl TypedValueParser<Value = T>
+where
+    T: DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    PossibleValuesParser::new(words)
+        .try_map(|word| T::deserialize(IntoDeserializer::<WordError>::into_deserializer(word)))
+}
 
 /// How a command prints its result.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Deserialize)]
@@ -50,11 +74,13 @@ pub fn text_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<S
     }))
 }
 
-/// Worker threads: the machine's cores unless the caller says otherwise.
+/// Worker threads: the machine's cores unless the caller says otherwise, and
+/// never more than a few per core, which only cost memory.
 pub fn threads(requested: Option<usize>) -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     requested
         .filter(|&n| n > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .map_or(cores, |n| n.min(cores * 4))
 }
 
 #[cfg(test)]

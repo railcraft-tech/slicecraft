@@ -38,7 +38,14 @@ impl CommandOutput {
     fn take(&mut self, product: Product, frontend: Frontend) {
         match product {
             Product::Nothing => {}
+            Product::Data {
+                text, json: true, ..
+            } if frontend == Frontend::Mcp => self.print(&compact(&text)),
             Product::Text(text) | Product::Data { text, .. } => self.print(&text),
+            Product::Pictured { data, picture } => {
+                self.take(*data, frontend);
+                self.take(*picture, frontend);
+            }
             Product::Many(items) => {
                 for item in items {
                     self.take(item, frontend);
@@ -95,6 +102,26 @@ impl CommandOutput {
     }
 }
 
+/// Indented JSON without the white space between its tokens: an agent pays
+/// for every character of a tool's answer.
+fn compact(json: &str) -> String {
+    let mut out = String::with_capacity(json.len() / 2);
+    let (mut quoted, mut escaped) = (false, false);
+    for c in json.chars() {
+        if quoted || !c.is_ascii_whitespace() {
+            out.push(c);
+        }
+        if escaped {
+            escaped = false;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if quoted && c == '\\' {
+            escaped = true;
+        }
+    }
+    out
+}
+
 /// MCP refuses images that add up to more than this.
 const MCP_IMAGE_BYTES: usize = 8 << 20;
 
@@ -124,15 +151,23 @@ pub enum Product {
     Nothing,
     /// A report for a person.
     Text(String),
-    /// Machine-readable data. `text` is how the CLI and MCP print it.
+    /// Machine-readable data. `text` is how it is printed: a report, or when
+    /// `json` the data itself, indented on the CLI and compact over MCP.
     Data {
         value: Value,
         text: String,
+        json: bool,
     },
     /// A file the command made but did not write.
     File {
         artifact: Box<Artifact>,
         target: Target,
+    },
+    /// Data and a picture of it. A front end delivers both; a script gets
+    /// the data with the picture in its `picture`.
+    Pictured {
+        data: Box<Product>,
+        picture: Box<Product>,
     },
     /// What a script emitted, in order.
     Many(Vec<Product>),
@@ -249,19 +284,16 @@ impl Outcome {
     pub fn serialized(data: &impl serde::Serialize) -> Result<Self> {
         let mut text = serde_json::to_string_pretty(data)?;
         text.push('\n');
-        Ok(Self::data(serde_json::to_value(data)?, text))
-    }
-
-    /// Data printed as `text`.
-    pub fn data(value: Value, text: impl Into<String>) -> Self {
-        Self::new(
+        let value = serde_json::to_value(data)?;
+        Ok(Self::new(
             Product::Data {
                 value,
-                text: text.into(),
+                text,
+                json: true,
             },
             "",
             0,
-        )
+        ))
     }
 
     /// `data` as JSON when `json`, else `human` text with the same value
@@ -274,7 +306,15 @@ impl Outcome {
         if json {
             Self::serialized(data)
         } else {
-            Ok(Self::data(serde_json::to_value(data)?, human()))
+            Ok(Self::new(
+                Product::Data {
+                    value: serde_json::to_value(data)?,
+                    text: human(),
+                    json: false,
+                },
+                "",
+                0,
+            ))
         }
     }
 
@@ -297,6 +337,20 @@ impl Outcome {
             "",
             0,
         )
+    }
+
+    /// This data with a picture of it.
+    pub fn with_picture(
+        mut self,
+        name: impl Into<String>,
+        bytes: impl Into<Arc<[u8]>>,
+        target: Target,
+    ) -> Self {
+        self.product = Product::Pictured {
+            data: Box::new(self.product),
+            picture: Box::new(Self::file(name, MediaType::Png, bytes, target).product),
+        };
+        self
     }
 
     /// Notes that come before the ones this outcome already has.
@@ -491,6 +545,18 @@ mod tests {
             fs::hard_link(&input, dir.join("hard.3mf")).unwrap();
             assert!(refuse_overwrite(&dir.join("hard.3mf"), &[&input]).is_err());
         }
+    }
+
+    #[test]
+    fn json_is_indented_on_the_cli_and_compact_over_mcp() {
+        let data = serde_json::json!({"a b": ["x \" { , \\", 1.5], "c": {"d": null}});
+        let print = |frontend| Outcome::serialized(&data).unwrap().deliver(frontend).stdout;
+        let (cli, mcp) = (print(Frontend::Cli), print(Frontend::Mcp));
+        assert_eq!(
+            cli,
+            format!("{}\n", serde_json::to_string_pretty(&data).unwrap())
+        );
+        assert_eq!(mcp, serde_json::to_string(&data).unwrap());
     }
 
     #[test]

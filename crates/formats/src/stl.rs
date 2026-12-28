@@ -33,10 +33,19 @@ fn kind<R: Read + Seek>(input: &mut R) -> Result<Option<u32>> {
             return Ok(Some(count));
         }
     }
-    if head.starts_with(b"solid") {
+    // Text has no zero bytes; a binary header that starts with `solid` has
+    // them after its name, or in its triangle count.
+    if head.starts_with(b"solid") && !head[..got].contains(&0) {
         return Ok(None);
     }
-    bail!("not an STL: neither the binary size nor an ASCII 'solid' header matches")
+    if got < 84 {
+        bail!("not an STL: {len} bytes, and no ASCII 'solid' header");
+    }
+    let count = u32::from_le_bytes(head[80..84].try_into().unwrap());
+    bail!(
+        "not a whole binary STL: its header says {count} triangles, which take {} bytes, and the file has {len}; it may be a broken download",
+        84 + 50 * u64::from(count)
+    )
 }
 
 /// Records per chunk the workers take: 4 MB.
@@ -56,8 +65,8 @@ pub fn bounds<R: Read + Seek>(mut input: R) -> Result<(Bounds, usize)> {
     let mut left = count as usize;
     let mut first = 0usize;
     let mut out = Bounds::EMPTY;
-    crate::parallel::ordered(
-        crate::parallel::threads(),
+    slicecraft_application::parallel::ordered(
+        slicecraft_application::parallel::threads(),
         || {
             if left == 0 {
                 return Ok(None);
@@ -102,8 +111,8 @@ pub fn transform_copy<R: Read + Seek, W: Write>(
     let mirror = t.determinant() < 0.0;
     let mut left = count as usize;
     let mut first = 0usize;
-    crate::parallel::ordered(
-        crate::parallel::threads(),
+    slicecraft_application::parallel::ordered(
+        slicecraft_application::parallel::threads(),
         || {
             if left == 0 {
                 return Ok(None);

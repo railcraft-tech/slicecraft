@@ -167,7 +167,7 @@ impl Provider for Thingiverse {
                 .collect(),
             print: print_settings(&thing),
             files,
-            note: None,
+            ..Default::default()
         })
     }
 

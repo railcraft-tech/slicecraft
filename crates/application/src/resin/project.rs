@@ -13,9 +13,10 @@ use slicecraft_domain::resin::project::{
 };
 use slicecraft_domain::resin::Plate;
 use slicecraft_domain::scene::Scene;
+use slicecraft_domain::sets::DisjointSets;
 
 use super::cavities::{cavities, CavityReport};
-use super::supports::is_supports;
+use super::layers::Sampling;
 use crate::ports::{PreviewRenderer, ResinProjects};
 
 /// Thumbnail size, pixels.
@@ -86,16 +87,9 @@ fn joints(p: &SupportPiece) -> Vec<Vec3> {
 /// tree. Returns each piece's tree.
 fn trees(supports: &[SupportPiece]) -> Vec<usize> {
     const CELL: f64 = 0.01;
-    let mut parent: Vec<usize> = (0..supports.len()).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
+    let mut sets = DisjointSets::new(supports.len());
     let key = |p: Vec3| p.map(|c| (c / CELL).floor() as i64);
-    let mut grid: HashMap<[i64; 3], Vec<(Vec3, usize)>> = HashMap::new();
+    let mut grid: HashMap<[i64; 3], Vec<(Vec3, u32)>> = HashMap::new();
     for (k, piece) in supports.iter().enumerate() {
         for j in joints(piece) {
             let c = key(j);
@@ -108,17 +102,18 @@ fn trees(supports: &[SupportPiece]) -> Vec<usize> {
                         for &(q, other) in near {
                             let d = [0, 1, 2].map(|i| q[i] - j[i]);
                             if d.iter().all(|x| x.abs() <= CELL) {
-                                let (a, b) = (find(&mut parent, k), find(&mut parent, other));
-                                parent[a] = b;
+                                sets.join(k as u32, other);
                             }
                         }
                     }
                 }
             }
-            grid.entry(c).or_default().push((j, k));
+            grid.entry(c).or_default().push((j, k as u32));
         }
     }
-    (0..supports.len()).map(|k| find(&mut parent, k)).collect()
+    (0..supports.len() as u32)
+        .map(|k| sets.find(k) as usize)
+        .collect()
 }
 
 /// The scene as a project: every object with printed parts is a model (in
@@ -135,7 +130,7 @@ pub fn build(scene: &Scene) -> Result<ResinProject> {
         if mesh.is_empty() {
             continue;
         }
-        if is_supports(o) {
+        if o.is_supports() {
             loose.extend(pieces(&mesh));
         } else {
             models.push(ProjectModel {
@@ -221,25 +216,22 @@ pub fn summarize(project: &ResinProject) -> Vec<ModelSummary> {
         .collect()
 }
 
-/// Each model's cavities with its supports, as it prints: sliced every
-/// `layer_height` mm at `pixel_mm` pixels; those under `min_volume` mm³
-/// only counted.
+/// Each model's cavities with its supports, as it prints, sliced as `how`
+/// says; those under `min_volume` mm³ only counted.
 pub fn check_cavities(
     project: &ResinProject,
-    layer_height: f64,
-    pixel_mm: f64,
-    threads: usize,
+    how: &Sampling<'_>,
     min_volume: f64,
-) -> Vec<CavityReport> {
+) -> Result<Vec<CavityReport>> {
     project
         .models
         .iter()
         .map(|m| {
-            let mut printed = m.mesh.clone();
+            let mut supports = Mesh::default();
             for p in &m.supports {
-                printed.append(&p.mesh);
+                supports.append(&p.mesh);
             }
-            cavities(&printed, layer_height, pixel_mm, threads, min_volume)
+            cavities(&[&m.mesh, &supports], how, min_volume)
         })
         .collect()
 }
@@ -316,8 +308,8 @@ pub fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resin::supports::MARK;
     use slicecraft_domain::scene::Object;
+    use slicecraft_domain::scene::SUPPORTS_MARK;
 
     fn supported(at: f64) -> Vec<SupportPiece> {
         let cone = |top: Vec3, bottom: Vec3, rt: f64, rb: f64, kind| SupportPiece {
@@ -366,19 +358,23 @@ mod tests {
         for x in [0.0, 30.0] {
             let model = Mesh::cuboid([x - 5.0, -5.0, 10.0], [x + 5.0, 5.0, 15.0]);
             let index = slicecraft_domain::resin::supports::ModelIndex::new(&model);
-            let set =
-                slicecraft_domain::resin::supports::SupportSettings::preset("medium").unwrap();
+            let set = slicecraft_domain::resin::supports::SupportSettings::default();
             let points = slicecraft_domain::resin::supports::support_points(
                 &index,
                 &[],
                 set.spacing,
                 set.overhang_angle,
+                &|| false,
             );
-            let (m, _) = slicecraft_domain::resin::supports::build_supports(&index, &points, &set);
+            let (m, _) =
+                slicecraft_domain::resin::supports::build_supports(&index, &points, &set, &|| {
+                    false
+                });
             mesh.append(&m);
         }
         s.parts[0].mesh = std::sync::Arc::new(mesh);
-        s.settings.push((MARK.0.into(), MARK.1.into()));
+        s.settings
+            .push((SUPPORTS_MARK.0.into(), SUPPORTS_MARK.1.into()));
         scene.objects.push(s);
         let p = build(&scene).unwrap();
         assert_eq!(p.models.len(), 2);

@@ -2,6 +2,9 @@
 
 use serde::Serialize;
 
+use super::moves::{tool_line, Machine};
+use super::Color;
+
 /// Totals from the comments OrcaSlicer, BambuStudio, and ElegooSlicer write
 /// at the end of a G-code file.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, schemars::JsonSchema)]
@@ -48,15 +51,56 @@ pub struct GcodeSummary {
 struct Walk {
     /// In a `;TYPE:Support...` section.
     support: bool,
-    /// `M82` absolute extrusion (the slicers default to relative, `M83`).
-    absolute: bool,
-    last_e: f64,
-    /// Filament pulled back and not yet pushed out again: extrusion that
-    /// repays it is not new material.
-    retracted: f64,
-    tool: usize,
+    machine: Machine,
+    filaments: Filaments,
+}
+
+/// The filaments a G-code file describes in its comments, by slot from 0.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Filaments {
+    colors: Vec<Color>,
+    /// g/cm³.
     density: Vec<f64>,
+    /// mm.
     diameter: Vec<f64>,
+}
+
+impl Filaments {
+    /// Take a comment's key and value, if they are about filaments.
+    pub fn read(&mut self, key: &str, value: &str) {
+        match key {
+            "filament_colour" => {
+                self.colors = value
+                    .split(';')
+                    .map_while(|c| Color::parse(c).ok())
+                    .collect();
+            }
+            "filament_density" => self.density = numbers(value),
+            "filament_diameter" => self.diameter = numbers(value),
+            _ => {}
+        }
+    }
+
+    pub fn color(&self, slot: usize) -> Option<Color> {
+        self.colors.get(slot).copied()
+    }
+
+    /// The weight of `mm` of a slot's filament, grams.
+    pub fn grams(&self, slot: usize, mm: f64) -> f64 {
+        let of = |list: &[f64], usual: f64| {
+            let value = list.get(slot).or(list.first());
+            value.copied().unwrap_or(usual)
+        };
+        let d = of(&self.diameter, 1.75);
+        mm * std::f64::consts::PI * d * d / 4.0 * of(&self.density, 1.24) / 1000.0
+    }
+}
+
+/// A comment's key and value: `; key = value`, `; key: value`, `;KEY:value`.
+pub fn comment(line: &str) -> Option<(&str, &str)> {
+    let text = line.trim_start().strip_prefix(';')?;
+    let (key, value) = text.split_once('=').or_else(|| text.split_once(':'))?;
+    Some((key.trim(), value.trim()))
 }
 
 /// `1d 2h 3m 4s`, as the slicers write durations, in seconds.
@@ -96,72 +140,21 @@ fn numbers(text: &str) -> Vec<f64> {
 
 impl GcodeSummary {
     /// Support filament in grams, from the header's densities and
-    /// diameters. Call after the last line.
+    /// diameters, and the changes of a print in one filament, which the
+    /// slicer does not write. Call after the last line.
     pub fn finish(&mut self) {
-        let w = &self.walk;
+        let slots_used = self.filament_g.iter().filter(|g| **g > 0.0).count();
+        if self.filament_changes.is_none() && slots_used == 1 {
+            self.filament_changes = Some(0);
+        }
         let grams: f64 = self
             .support_mm
             .iter()
             .enumerate()
-            .map(|(slot, mm)| {
-                let d = w
-                    .diameter
-                    .get(slot)
-                    .or(w.diameter.first())
-                    .copied()
-                    .unwrap_or(1.75);
-                let rho = w
-                    .density
-                    .get(slot)
-                    .or(w.density.first())
-                    .copied()
-                    .unwrap_or(1.24);
-                mm * std::f64::consts::PI * d * d / 4.0 * rho / 1000.0
-            })
+            .map(|(slot, mm)| self.walk.filaments.grams(slot, *mm))
             .sum();
-        self.support_g = Some((grams * 100.0).round() / 100.0);
-    }
-
-    fn moves(&mut self, t: &str) {
-        let t = t.split(';').next().unwrap_or_default().trim_end();
-        let w = &mut self.walk;
-        if t.is_empty() {
-            return;
-        }
-        match t.split_whitespace().next() {
-            Some("M82") => w.absolute = true,
-            Some("M83") => w.absolute = false,
-            Some("G92") => {
-                if let Some(e) = t.split_whitespace().find_map(|p| p.strip_prefix('E')) {
-                    w.last_e = e.parse().unwrap_or(0.0);
-                }
-            }
-            Some("G1" | "G0" | "G2" | "G3") => {
-                let Some(e) = t
-                    .split_whitespace()
-                    .find_map(|p| p.strip_prefix('E'))
-                    .and_then(|e| e.parse::<f64>().ok())
-                else {
-                    return;
-                };
-                let mut de = if w.absolute { e - w.last_e } else { e };
-                w.last_e = if w.absolute { e } else { w.last_e + e };
-                if de < 0.0 {
-                    w.retracted -= de;
-                    return;
-                }
-                let repaid = de.min(w.retracted);
-                w.retracted -= repaid;
-                de -= repaid;
-                if w.support && de > 0.0 {
-                    if self.support_mm.len() <= w.tool {
-                        self.support_mm.resize(w.tool + 1, 0.0);
-                    }
-                    self.support_mm[w.tool] += de;
-                }
-            }
-            _ => {}
-        }
+        // A sum of nothing is -0.
+        self.support_g = Some((grams * 100.0).round() / 100.0 + 0.0);
     }
 
     /// Feed one line. The footer's lines can come in any order; moves are
@@ -171,20 +164,17 @@ impl GcodeSummary {
         if let Some(kind) = t.strip_prefix(";TYPE:") {
             self.walk.support = kind.trim().starts_with("Support");
         }
-        self.moves(t);
-        let tool = t.len() > 1 && t.starts_with('T') && t[1..].chars().all(|c| c.is_ascii_digit());
-        let code = t.split(';').next().unwrap_or_default().trim();
-        let tool_code = code.len() > 1
-            && code.starts_with('T')
-            && code[1..].chars().all(|c| c.is_ascii_digit());
-        if tool_code {
-            // Slicers use T1000 and the like for other things.
-            if let Ok(n) = code[1..].parse::<usize>() {
-                if n < 64 {
-                    self.walk.tool = n;
+        if let Some(m) = self.walk.machine.run(t) {
+            if self.walk.support && m.fed > 0.0 {
+                let tool = self.walk.machine.tool();
+                if self.support_mm.len() <= tool {
+                    self.support_mm.resize(tool + 1, 0.0);
                 }
+                self.support_mm[tool] += m.fed;
             }
+            return;
         }
+        let tool = tool_line(t).is_some();
         if t.starts_with("M6211") || tool {
             if tool {
                 self.t_lines += 1;
@@ -198,18 +188,13 @@ impl GcodeSummary {
             };
             return;
         }
-        let Some(comment) = t.strip_prefix(';') else {
-            return;
-        };
-        let comment = comment.trim();
-        if let Some(g) = comment.strip_prefix("generated by ") {
-            self.generator.get_or_insert_with(|| g.to_string());
+        if let Some(by) = t.strip_prefix("; generated by ") {
+            self.generator.get_or_insert_with(|| by.trim().to_string());
             return;
         }
-        let Some((key, value)) = comment.split_once('=').or_else(|| comment.split_once(':')) else {
+        let Some((key, value)) = comment(t) else {
             return;
         };
-        let (key, value) = (key.trim(), value.trim());
         match key {
             "estimated printing time (normal mode)" => self.print_seconds = parse_duration(value),
             "total layers count" | "total layer number" => self.layers = value.parse().ok(),
@@ -221,9 +206,7 @@ impl GcodeSummary {
             "filament used [g]" => self.filament_g = numbers(value),
             "total filament used [g]" => self.total_g = value.parse().ok(),
             "total filament cost" => self.total_cost = value.parse().ok(),
-            "filament_density" => self.walk.density = numbers(value),
-            "filament_diameter" => self.walk.diameter = numbers(value),
-            _ => {}
+            _ => self.walk.filaments.read(key, value),
         }
     }
 }
@@ -240,6 +223,16 @@ mod tests {
         assert_eq!(s.print_seconds, Some(5314.0));
         assert_eq!(s.layers, Some(148));
         assert_eq!(s.filament_changes, Some(5));
+
+        // One filament: the slicer writes no count, and there is none.
+        let changes = |grams: &str| {
+            let mut s = GcodeSummary::default();
+            s.line(&format!("; filament used [g] = {grams}"));
+            s.finish();
+            s.filament_changes
+        };
+        assert_eq!(changes("0.00, 12.5"), Some(0));
+        assert_eq!(changes("3.1, 12.5"), None);
         assert_eq!(s.filament_g, vec![26.77, 2.34, 0.0, 0.0]);
         assert!((s.filament_m[0] - 8.90274).abs() < 1e-9);
         assert_eq!(s.total_g, Some(29.11));

@@ -7,12 +7,14 @@
 //! much of the model hangs on it, as PrusaSlicer follows small parts
 //! upward before it ignores them.
 
+use anyhow::Result;
 use serde::Serialize;
 use slicecraft_domain::geometry::Vec3;
 use slicecraft_domain::mesh::Mesh;
 use slicecraft_domain::resin::islands::{links, regions, samples};
+use slicecraft_domain::sets::DisjointSets;
 
-use super::layers::Frame;
+use super::layers::{Frame, Sampling};
 
 /// One island: a region that starts in mid-air.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -50,6 +52,25 @@ pub struct IslandReport {
     pub islands: Vec<Island>,
 }
 
+impl IslandReport {
+    /// The same with the islands most hangs on first, `most` of them at most.
+    #[must_use]
+    pub fn largest_first(mut self, most: usize) -> Self {
+        self.islands.sort_by(|a, b| b.volume.total_cmp(&a.volume));
+        self.islands.truncate(most);
+        self
+    }
+
+    /// How many of the listed islands have [`MIN_VOLUME`] or more hanging
+    /// on them.
+    pub fn counted(&self) -> usize {
+        self.islands
+            .iter()
+            .filter(|i| i.volume >= MIN_VOLUME)
+            .count()
+    }
+}
+
 /// What a worker keeps of one layer.
 #[derive(Default)]
 struct LayerFacts {
@@ -60,24 +81,14 @@ struct LayerFacts {
     starts: Vec<(u32, Island)>,
 }
 
-fn find(parent: &mut [u32], mut x: u32) -> u32 {
-    while parent[x as usize] != x {
-        parent[x as usize] = parent[parent[x as usize] as usize];
-        x = parent[x as usize];
-    }
-    x
-}
+/// Hanging volume, mm³, from which an island counts as one to support: less
+/// is a hair tip or a fine edge that joins the model within a few layers.
+pub const MIN_VOLUME: f64 = 0.03;
 
-/// Islands of `mesh` sliced every `layer_height` mm from `base` (the
-/// plate; `None` is the mesh's own bottom) at `pixel_mm` pixels, on
-/// `threads` threads. The first layer stands on the plate, so it has none.
-pub fn islands(
-    mesh: &Mesh,
-    layer_height: f64,
-    pixel_mm: f64,
-    threads: usize,
-    base: Option<f64>,
-) -> IslandReport {
+/// Islands of `meshes`, taken together as one model, sliced as `how` says.
+/// The first layer stands on the plate, so it has none.
+pub fn islands(meshes: &[&Mesh], how: &Sampling<'_>) -> Result<IslandReport> {
+    let (layer_height, pixel_mm) = (how.layer_height, how.pixel_mm);
     let mut report = IslandReport {
         layer_height,
         pixel_mm,
@@ -85,14 +96,16 @@ pub fn islands(
         count: 0,
         islands: Vec::new(),
     };
-    let Some(frame) = Frame::new(mesh, layer_height, pixel_mm, base) else {
-        return report;
+    let Some(frame) = Frame::new(meshes, how)? else {
+        return Ok(report);
     };
     report.layers = frame.layers;
     let apart_px = 5.0 / pixel_mm;
     let long_px = 1.7 / pixel_mm;
     let facts: Vec<LayerFacts> = frame.scan(
-        threads,
+        how.threads,
+        how.task,
+        "looking for islands, layer",
         |runs| {
             let (labels, regs) = regions(&runs);
             (runs, labels, regs)
@@ -148,7 +161,7 @@ pub fn islands(
             }
             f
         },
-    );
+    )?;
     // Up the layers: a region is held when it rests on a held region (the
     // first layer stands on the plate); regions that are not join the
     // structures they rest on.
@@ -159,7 +172,7 @@ pub fn islands(
     }
     let total = *offset.last().unwrap() as usize;
     let mut held = vec![false; total];
-    let mut parent: Vec<u32> = (0..total as u32).collect();
+    let mut sets = DisjointSets::new(total);
     for (i, f) in facts.iter().enumerate() {
         let here = offset[i];
         if i == 0 {
@@ -177,10 +190,7 @@ pub fn islands(
         for &(r, b) in &f.links {
             let (g, gb) = (here + r, there + b);
             if !held[g as usize] && !held[gb as usize] {
-                let (x, y) = (find(&mut parent, g), find(&mut parent, gb));
-                if x != y {
-                    parent[x as usize] = y;
-                }
+                sets.join(g, gb);
             }
         }
     }
@@ -189,7 +199,7 @@ pub fn islands(
         for (r, px) in f.pixels.iter().enumerate() {
             let g = offset[i] + r as u32;
             if !held[g as usize] {
-                let root = find(&mut parent, g);
+                let root = sets.find(g);
                 volume[root as usize] += px;
             }
         }
@@ -198,7 +208,7 @@ pub fn islands(
     let mut found = Vec::new();
     for (i, f) in facts.into_iter().enumerate() {
         for (r, mut island) in f.starts {
-            let root = find(&mut parent, offset[i] + r);
+            let root = sets.find(offset[i] + r);
             island.volume = (volume[root as usize] as f64 * voxel * 1000.0).round() / 1000.0;
             island.x = (island.x * 100.0).round() / 100.0;
             island.y = (island.y * 100.0).round() / 100.0;
@@ -209,18 +219,30 @@ pub fn islands(
     found.sort_by(|a, b| a.z.total_cmp(&b.z));
     report.count = found.len();
     report.islands = found;
-    report
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task::Task;
+
+    fn found(mesh: &Mesh, threads: usize, base: Option<f64>) -> IslandReport {
+        let how = Sampling {
+            layer_height: 0.1,
+            pixel_mm: 0.1,
+            base,
+            threads,
+            task: &Task::FREE,
+        };
+        islands(&[mesh], &how).unwrap()
+    }
 
     #[test]
     fn a_floating_box_is_one_island_and_a_standing_one_none() {
         let mut m = Mesh::cuboid([0.0; 3], [10.0, 10.0, 10.0]);
         m.append(&Mesh::cuboid([20.0, 0.0, 5.0], [24.0, 4.0, 8.0]));
-        let r = islands(&m, 0.1, 0.1, 3, None);
+        let r = found(&m, 3, None);
         assert_eq!(r.count, 1, "{r:?}");
         let i = &r.islands[0];
         assert!((i.z - 5.05).abs() < 1e-9, "{i:?}");
@@ -254,7 +276,7 @@ mod tests {
         ];
         let mut scene = Mesh::cuboid([30.0, 0.0, 0.0], [31.0, 1.0, 1.0]);
         scene.append(&m);
-        let r = islands(&scene, 0.1, 0.1, 2, Some(0.0));
+        let r = found(&scene, 2, Some(0.0));
         let tip = r.islands.iter().min_by(|a, b| a.z.total_cmp(&b.z)).unwrap();
         assert!(tip.area < 0.1, "{tip:?}");
         assert!(tip.volume > 1000.0, "{tip:?}");

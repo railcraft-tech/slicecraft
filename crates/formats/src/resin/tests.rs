@@ -141,3 +141,24 @@ fn a_ctb_is_refused_with_a_way_forward() {
     assert!(err.to_string().contains(".goo only"), "{err}");
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn a_slice_that_fails_leaves_the_file_that_was_there() {
+    let machine = printer::Catalog::built_in()
+        .find("saturn4-ultra-16k")
+        .unwrap()
+        .clone();
+    let resin = machine.resin().unwrap();
+    let path = temp("kept/earlier.goo");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"the earlier slice").unwrap();
+    let mut writer = ResinFileStore.create(&path, ResinFormat::Goo).unwrap();
+    writer
+        .begin(&job(resin.plate, resin.defaults.clone()))
+        .unwrap();
+    // The slicing stops here: no layers, no end.
+    drop(writer);
+    assert_eq!(std::fs::read(&path).unwrap(), b"the earlier slice");
+    let left = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+    assert_eq!(left, 1, "the unfinished file is gone");
+}

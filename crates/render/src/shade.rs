@@ -223,7 +223,8 @@ fn fill_triangle(
     }
     let area =
         (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
-    if area.abs() < 1e-12 {
+    // Written so that NaN fails it too: its box clamps to the whole band.
+    if !(area.abs() >= 1e-12 && area.is_finite()) {
         return;
     }
     for y in min_y as usize..=max_y as usize {
