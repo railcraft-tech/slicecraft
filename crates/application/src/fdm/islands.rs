@@ -78,16 +78,15 @@ struct Found {
 }
 
 impl Cut {
-    fn lines(&self) -> Vec<&Line> {
-        let lines = self.layer.lines.iter();
-        lines.filter(|l| l.role == Role::Model).collect()
+    fn lines(&self) -> impl Iterator<Item = &Line> {
+        self.layer.lines.iter().filter(|l| l.role == Role::Model)
     }
 
     /// Worked out by the first worker that asks: the one for this layer, or
     /// one for a layer above it.
     fn found(&self) -> &Found {
         self.found.get_or_init(|| {
-            let (pieces, labels) = pieces(&self.lines());
+            let (pieces, labels) = pieces(&self.lines().collect::<Vec<_>>());
             Found { pieces, labels }
         })
     }
@@ -113,7 +112,7 @@ struct LayerFacts {
 fn look(cut: &Cut, under: &[Arc<Cut>]) -> LayerFacts {
     let (layer, mark) = (&cut.layer, cut.layer.mark);
     let Found { pieces, labels } = cut.found();
-    let lines = cut.lines();
+    let lines: Vec<_> = cut.lines().collect();
     let mut below: Vec<(&Line, Rest)> = Vec::new();
     for lower in under {
         let lines = lower.layer.lines.iter();
@@ -121,7 +120,7 @@ fn look(cut: &Cut, under: &[Arc<Cut>]) -> LayerFacts {
         if mark.lies_on(&lower.layer.mark) {
             let labels = lower.found().labels.iter();
             let rests = labels.map(|piece| Some((lower.layer.index, *piece)));
-            below.extend(lower.lines().into_iter().zip(rests));
+            below.extend(lower.lines().zip(rests));
         }
     }
     let resting = links(&lines, labels, &below);
@@ -129,14 +128,26 @@ fn look(cut: &Cut, under: &[Arc<Cut>]) -> LayerFacts {
     for (piece, _) in &resting {
         lies[*piece as usize] = true;
     }
-    let starts = (0..).zip(pieces).filter(|(i, _)| !lies[*i as usize]);
+    let mut slots = vec![Vec::new(); pieces.len()];
+    for (line, &piece) in lines.iter().zip(labels) {
+        let piece = piece as usize;
+        if !lies[piece] {
+            let slot = line.slot as u32 + 1;
+            if !slots[piece].contains(&slot) {
+                slots[piece].push(slot);
+            }
+        }
+    }
+    let starts = (0..)
+        .zip(pieces)
+        .zip(slots)
+        .filter(|((i, _), _)| !lies[*i as usize]);
     LayerFacts {
         mark,
         volumes: pieces.iter().map(|p| p.area * mark.height).collect(),
         starts: starts
-            .map(|(i, piece)| {
-                let own = lines.iter().zip(labels).filter(|(_, l)| **l == i);
-                let slots: BTreeSet<u32> = own.map(|(l, _)| l.slot as u32 + 1).collect();
+            .map(|((i, piece), mut slots)| {
+                slots.sort_unstable();
                 let island = FdmIsland {
                     layer: layer.index as u32,
                     z: rounded(mark.z, 4),
@@ -144,7 +155,7 @@ fn look(cut: &Cut, under: &[Arc<Cut>]) -> LayerFacts {
                     bounds: piece.bounds.map(|v| rounded(v, 2)),
                     area_mm2: rounded(piece.area, 3),
                     volume_mm3: 0.0,
-                    slots: slots.into_iter().collect(),
+                    slots,
                 };
                 (i, island)
             })
@@ -234,6 +245,7 @@ impl Print {
 
 /// Check every layer of the G-code `input`, reading it once.
 pub fn islands(input: &mut impl BufRead, threads: usize, task: &Task) -> Result<FdmIslandReport> {
+    task.check()?;
     let mut layers = Layers::new(input, task);
     // The layers just read, which can hold up the next.
     let mut last: VecDeque<Arc<Cut>> = VecDeque::new();
@@ -258,7 +270,10 @@ pub fn islands(input: &mut impl BufRead, threads: usize, task: &Task) -> Result<
             }
             Ok(Some((cut, under)))
         },
-        |(cut, under)| Ok(look(&cut, &under)),
+        |(cut, under)| {
+            task.check()?;
+            Ok(look(&cut, &under))
+        },
         |facts| {
             print.add(facts);
             Ok(())
@@ -338,6 +353,27 @@ mod tests {
         // Nor does a brim hold anything.
         let brim = check(&gcode(&[&[WALL, ("Brim", 1.0, 3.0, 5.0)], &[WALL, dash]]));
         assert_eq!(brim.count, 1);
+    }
+
+    #[test]
+    fn islands_list_their_own_slots_once_in_order() {
+        let text = gcode(&[&[WALL], &[WALL]]);
+        let loose = "\
+T2
+G1 X1 Y5
+G1 X2 Y5 E1
+T0
+G1 X3 Y5 E1
+T2
+G1 X4 Y5 E1
+T1
+G1 X1 Y8
+G1 X2 Y8 E1
+";
+        let r = check(&format!("{text}{loose}"));
+        assert_eq!(r.count, 2);
+        assert_eq!(r.islands[0].slots, [1, 3]);
+        assert_eq!(r.islands[1].slots, [2]);
     }
 
     #[test]

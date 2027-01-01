@@ -57,6 +57,9 @@ pub struct LayerArgs {
 pub struct IslandsArgs {
     /// A .gcode file from ElegooSlicer, OrcaSlicer, BambuStudio, or PrusaSlicer.
     pub input: PathBuf,
+    /// Maximum island details to return. Use 0 for totals only.
+    #[arg(long)]
+    pub limit: Option<usize>,
     /// human or json.
     #[arg(long, value_enum, default_value_t)]
     #[serde(default)]
@@ -86,8 +89,11 @@ fn open(path: &Path) -> Result<BufReader<File>> {
 pub fn islands(cwd: &Path, files: &Files, args: &IslandsArgs) -> Outcome {
     Outcome::from_result((|| {
         let input = place(cwd, &args.input);
-        let report = find_islands(&mut open(&input)?, threads(None), files.task())
+        let mut report = find_islands(&mut open(&input)?, threads(None), files.task())
             .with_context(|| format!("cannot check {}", input.display()))?;
+        if let Some(limit) = args.limit {
+            report.islands.truncate(limit);
+        }
         Outcome::report(&report, args.format.is_json(), || {
             islands_text(&report, &args.input)
         })
@@ -105,7 +111,8 @@ fn islands_text(r: &FdmIslandReport, input: &Path) -> String {
             r.large
         )
     };
-    for i in r.islands.iter().take(SHOWN) {
+    let shown = r.islands.len().min(SHOWN);
+    for i in r.islands.iter().take(shown) {
         out.push_str(&format!(
             "  layer {} (z {}): {} mm² at {},{}, slot {}; {} mm³ hangs on it\n",
             i.layer,
@@ -117,8 +124,8 @@ fn islands_text(r: &FdmIslandReport, input: &Path) -> String {
             i.volume_mm3
         ));
     }
-    if r.count > SHOWN {
-        out.push_str(&format!("  and {} more\n", r.count - SHOWN));
+    if r.count > shown && shown != 0 {
+        out.push_str(&format!("  and {} more\n", r.count - shown));
     }
     out.push_str(&format!(
         "the print is more than one piece in {} layer(s); the nozzle travels without filament in {}\n",

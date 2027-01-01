@@ -501,6 +501,9 @@ pub fn links<L: Copy + Ord>(
     under: &[(&Line, L)],
 ) -> BTreeSet<(u32, L)> {
     let mut found = BTreeSet::new();
+    if lines.is_empty() || under.is_empty() {
+        return found;
+    }
     // The lines under are numbered after the layer's own.
     let count = lines.len() as u32;
     let all = lines.iter().copied().chain(under.iter().map(|(l, _)| *l));

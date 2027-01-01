@@ -35,26 +35,35 @@ impl CommandOutput {
         }
     }
 
-    fn take(&mut self, product: Product, frontend: Frontend) {
+    fn take(&mut self, product: Product, frontend: Frontend, image_budget: &mut Option<usize>) {
         match product {
             Product::Nothing => {}
             Product::Data {
-                text, json: true, ..
-            } if frontend == Frontend::Mcp => self.print(&compact(&text)),
+                mut text,
+                json: true,
+                ..
+            } if frontend == Frontend::Mcp => {
+                compact(&mut text);
+                if self.stdout.is_empty() {
+                    self.stdout = text;
+                } else {
+                    self.print(&text);
+                }
+            }
             Product::Text(text) | Product::Data { text, .. } => self.print(&text),
             Product::Pictured { data, picture } => {
-                self.take(*data, frontend);
-                self.take(*picture, frontend);
+                self.take(*data, frontend, image_budget);
+                self.take(*picture, frontend, image_budget);
             }
             Product::Many(items) => {
                 for item in items {
-                    self.take(item, frontend);
+                    self.take(item, frontend, image_budget);
                 }
             }
             Product::File {
                 artifact,
                 target: Target::Inline,
-            } if frontend == Frontend::Mcp => self.attach(*artifact),
+            } if frontend == Frontend::Mcp => self.attach(*artifact, image_budget),
             Product::File { artifact, target } => match write_file(&artifact, &target) {
                 Ok(Written::Stdout(text)) => self.print(&text),
                 Ok(Written::Path(path, replaced)) => {
@@ -79,11 +88,15 @@ impl CommandOutput {
         self.stdout.push_str(text);
     }
 
-    fn attach(&mut self, artifact: Artifact) {
+    fn attach(&mut self, artifact: Artifact, image_budget: &mut Option<usize>) {
         if artifact.media == MediaType::Png {
-            self.images.push(artifact);
-            let total: usize = self.images.iter().map(|image| image.bytes.len()).sum();
-            if total > MCP_IMAGE_BYTES {
+            let Some(remaining) = *image_budget else {
+                return;
+            };
+            *image_budget = remaining.checked_sub(artifact.bytes.len());
+            if image_budget.is_some() {
+                self.images.push(artifact);
+            } else {
                 self.images.clear();
                 self.fail(&format!(
                     "the images come to more than {} MiB. Ask for smaller ones (size, step) or save them instead",
@@ -102,15 +115,11 @@ impl CommandOutput {
     }
 }
 
-/// Indented JSON without the white space between its tokens: an agent pays
-/// for every character of a tool's answer.
-fn compact(json: &str) -> String {
-    let mut out = String::with_capacity(json.len() / 2);
+/// Remove JSON formatting in place while preserving field order and strings.
+fn compact(json: &mut String) {
     let (mut quoted, mut escaped) = (false, false);
-    for c in json.chars() {
-        if quoted || !c.is_ascii_whitespace() {
-            out.push(c);
-        }
+    json.retain(|c| {
+        let keep = quoted || !c.is_ascii_whitespace();
         if escaped {
             escaped = false;
         } else if c == '"' {
@@ -118,8 +127,8 @@ fn compact(json: &str) -> String {
         } else if quoted && c == '\\' {
             escaped = true;
         }
-    }
-    out
+        keep
+    });
 }
 
 /// MCP refuses images that add up to more than this.
@@ -371,7 +380,7 @@ impl Outcome {
             code: self.code,
             images: Vec::new(),
         };
-        output.take(self.product, frontend);
+        output.take(self.product, frontend, &mut Some(MCP_IMAGE_BYTES));
         output
     }
 }
@@ -573,5 +582,28 @@ mod tests {
         let inline = Outcome::file("x.png", MediaType::Png, vec![1, 2], Target::Inline)
             .deliver(Frontend::Mcp);
         assert_eq!(inline.images.len(), 1);
+    }
+
+    #[test]
+    fn exceeding_the_inline_image_budget_discards_all_images_once() {
+        let png = |len| {
+            Outcome::file("preview.png", MediaType::Png, vec![0; len], Target::Inline).product
+        };
+        let exact =
+            Outcome::new(Product::Many(vec![png(MCP_IMAGE_BYTES)]), "", 0).deliver(Frontend::Mcp);
+        assert_eq!(exact.images.len(), 1);
+
+        let items = vec![
+            png(MCP_IMAGE_BYTES),
+            Product::Many(vec![png(1), png(MCP_IMAGE_BYTES + 1)]),
+            png(1),
+            Product::Text("report".into()),
+        ];
+        let exceeded = Outcome::new(Product::Many(items), "", 0).deliver(Frontend::Mcp);
+        assert_eq!(exceeded.code, 1);
+        assert!(exceeded.images.is_empty());
+        assert_eq!(exceeded.stderr.lines().count(), 1);
+        assert!(exceeded.stderr.contains("more than 8 MiB"));
+        assert_eq!(exceeded.stdout, "report");
     }
 }

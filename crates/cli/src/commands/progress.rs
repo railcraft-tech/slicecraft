@@ -26,6 +26,11 @@ impl Throttle {
         let Progress::Layers { done, total, .. } = progress else {
             return true;
         };
+        self.due() || done == total
+    }
+
+    /// Rate limit any kind of update, including stages emitted by scripts.
+    pub(super) fn due(&self) -> bool {
         let Ok(mut last) = self.last.lock() else {
             return false;
         };
@@ -34,7 +39,7 @@ impl Throttle {
         if due {
             *last = Some(now);
         }
-        due || done == total
+        due
     }
 }
 

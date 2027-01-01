@@ -60,7 +60,7 @@ let picture = resin_layer(#{ input: "part.goo", index: -1, output: "inline" });
 emit(picture);
 
 // A picture of the three places in a print that need a support most.
-for i in fdm_islands(#{ input: "part.gcode" }).islands.extract(0, 3) {
+for i in fdm_islands(#{ input: "part.gcode", limit: 3 }).islands {
     emit(fdm_layer(#{ input: "part.gcode", index: i.layer, show: "pieces", output: "inline" }).picture);
 }
 ```
