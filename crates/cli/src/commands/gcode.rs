@@ -57,7 +57,7 @@ pub struct LayerArgs {
 pub struct IslandsArgs {
     /// A .gcode file from ElegooSlicer, OrcaSlicer, BambuStudio, or PrusaSlicer.
     pub input: PathBuf,
-    /// Maximum island details to return. Use 0 for totals only.
+    /// Maximum island details to return, capped at 100 in JSON and 12 in text. Use 0 for totals only.
     #[arg(long)]
     pub limit: Option<usize>,
     /// human or json.

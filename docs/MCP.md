@@ -4,7 +4,7 @@
 
 With `format: "json"`, reports use compact JSON in a text block. Any notes appear in a separate text block. Use `output: "inline"` for image content. If the total PNG size exceeds 8 MiB, the response reports an error and omits the images.
 
-Long-running commands check for cancellation during work. For calls with a `progressToken`, the server samples progress at most once per second. Tool annotations mark read-only tools and tools that contact external services.
+Long-running commands check for cancellation during work. For calls with a `progressToken`, the server keeps the latest progress message and sends updates at most once per second during work. A final pending update is sent before the result. Tool annotations mark read-only tools and tools that contact external services.
 
 ```json
 { "mcpServers": { "slicecraft": { "command": "/path/to/slicecraft", "args": ["mcp"] } } }

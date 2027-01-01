@@ -1,6 +1,7 @@
 //! `slicecraft mcp` speaks MCP on standard input and output.
 //! Each tool call carries its own `cwd`. The process directory stays put.
 
+use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -15,10 +16,11 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 use slicecraft_application::task::Task;
+use tokio::sync::{oneshot, watch};
 
 use super::files::Files;
 use super::output::{CommandOutput, Frontend};
-use super::progress::Throttle;
+use super::progress::forward_progress;
 use super::tools;
 
 pub const INSTRUCTIONS: &str = "slicecraft prepares resin and FDM prints. Every call needs an absolute cwd for relative paths and slicecraft.yaml. \
@@ -76,34 +78,32 @@ impl ServerHandler for Server {
         // the tool runs, so a client waiting on a long one hears from it.
         let (task, forward) = match context.meta.get_progress_token() {
             Some(token) => {
-                let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(1);
+                let (updates, receiver) = watch::channel(String::new());
+                let (finish, finished) = oneshot::channel();
                 let peer = context.peer.clone();
+                let cancelled = context.ct.clone();
                 let forward = tokio::spawn(async move {
                     let mut n = 0.0;
-                    while let Some(message) = rx.recv().await {
+                    let send = |message| {
                         n += 1.0;
-                        if peer
-                            .notify_progress(
-                                ProgressNotificationParam::new(token.clone(), n)
-                                    .with_message(message),
-                            )
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
+                        let peer = peer.clone();
+                        let update =
+                            ProgressNotificationParam::new(token.clone(), n).with_message(message);
+                        async move { peer.notify_progress(update).await.is_ok() }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => {}
+                        _ = forward_progress(receiver, finished, Duration::from_secs(1), send) => {}
                     }
                 });
-                let throttle = Throttle::new(Duration::from_secs(1));
                 let task = task.heard_by(Arc::new(move |p| {
-                    if !throttle.due() {
-                        return;
-                    }
-                    if let Ok(slot) = tx.try_reserve() {
-                        slot.send(p.to_string());
-                    }
+                    updates.send_modify(|message| {
+                        message.clear();
+                        write!(message, "{p}").expect("writing to a String is infallible");
+                    });
                 }));
-                (task, Some(forward))
+                (task, Some((finish, forward)))
             }
             None => (task, None),
         };
@@ -116,7 +116,8 @@ impl ServerHandler for Server {
         })
         .await
         .unwrap_or_else(|err| tool_error(format!("slicecraft: {err}\n")));
-        if let Some(forward) = forward {
+        if let Some((finish, forward)) = forward {
+            let _ = finish.send(());
             let _ = forward.await;
         }
         Ok(result.into())

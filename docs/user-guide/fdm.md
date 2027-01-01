@@ -165,9 +165,9 @@ It reads G-code from ElegooSlicer, OrcaSlicer, BambuStudio, and PrusaSlicer. The
 slicecraft fdm islands enclosure.gcode
 ```
 
-Checks every layer in one reading (about two seconds for 100 MB) for islands: pieces that rest on nothing in the layer below, nor on a support. Each is listed with its layer, its place, and the volume that hangs on it before it joins the rest of the print, the most first. One with 1 mm³ or more is worth a look, and a support (`fdm paint` with `supports: enforce`) or a changed model. Less is a crumb or a hair, of which a detailed figure can have hundreds.
+Checks every layer in one reading (about two seconds for 100 MB) for islands: pieces that rest on nothing in the layer below, nor on a support. The report lists islands by descending hanging volume, with each island's layer and position. One with 1 mm³ or more is worth a look, and a support (`fdm paint` with `supports: enforce`) or a changed model. Less is a crumb or a hair, of which a detailed figure can have hundreds.
 
-It also tells in how many layers the print is more than one piece, and in how many the nozzle travels without laying filament. A vase should be one piece everywhere, with travels only in its bottom layers and the last one.
+Use `--limit N` to shorten the list or `--limit 0` for totals only. Text lists up to 12 islands and JSON lists up to 100. Totals cover the whole print, including the number of layers split into pieces and the number with travel moves. A vase should be one piece everywhere, with travels only in its bottom layers and the last one.
 
 ## Thumbnails for G-code sliced elsewhere
 
