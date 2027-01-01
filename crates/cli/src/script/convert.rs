@@ -3,7 +3,7 @@
 use rhai::{Dynamic, Map};
 use serde_json::Value;
 
-use crate::commands::output::{write_file, written, Artifact, Outcome, Product, Target, Written};
+use crate::commands::output::{write_file, written, Artifact, Frontend, Product, Target, Written};
 
 use super::Session;
 
@@ -86,7 +86,7 @@ pub fn holds_files(value: &Dynamic) -> bool {
 }
 
 /// What `emit` turns a script value into.
-pub fn emitted(value: Dynamic) -> Result<Product, String> {
+pub fn emitted(value: Dynamic, frontend: Frontend) -> Result<Product, String> {
     if value.is_unit() {
         return Ok(Product::Nothing);
     }
@@ -103,7 +103,8 @@ pub fn emitted(value: Dynamic) -> Result<Product, String> {
         }
         return Ok(Product::Text(text));
     }
-    Outcome::serialized(&to_json(&value)?)
-        .map(|o| o.product)
+    frontend
+        .json(&to_json(&value)?)
+        .map(Product::Text)
         .map_err(|err| err.to_string())
 }

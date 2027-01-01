@@ -35,26 +35,29 @@ impl CommandOutput {
         }
     }
 
-    fn take(&mut self, product: Product, frontend: Frontend) {
+    fn take(&mut self, product: Product, frontend: Frontend, image_budget: &mut Option<usize>) {
         match product {
             Product::Nothing => {}
-            Product::Data {
-                text, json: true, ..
-            } if frontend == Frontend::Mcp => self.print(&compact(&text)),
-            Product::Text(text) | Product::Data { text, .. } => self.print(&text),
+            Product::Text(text) | Product::Data { text, .. } => {
+                if self.stdout.is_empty() {
+                    self.stdout = text;
+                } else {
+                    self.print(&text);
+                }
+            }
             Product::Pictured { data, picture } => {
-                self.take(*data, frontend);
-                self.take(*picture, frontend);
+                self.take(*data, frontend, image_budget);
+                self.take(*picture, frontend, image_budget);
             }
             Product::Many(items) => {
                 for item in items {
-                    self.take(item, frontend);
+                    self.take(item, frontend, image_budget);
                 }
             }
             Product::File {
                 artifact,
                 target: Target::Inline,
-            } if frontend == Frontend::Mcp => self.attach(*artifact),
+            } if frontend == Frontend::Mcp => self.attach(*artifact, image_budget),
             Product::File { artifact, target } => match write_file(&artifact, &target) {
                 Ok(Written::Stdout(text)) => self.print(&text),
                 Ok(Written::Path(path, replaced)) => {
@@ -79,11 +82,15 @@ impl CommandOutput {
         self.stdout.push_str(text);
     }
 
-    fn attach(&mut self, artifact: Artifact) {
+    fn attach(&mut self, artifact: Artifact, image_budget: &mut Option<usize>) {
         if artifact.media == MediaType::Png {
-            self.images.push(artifact);
-            let total: usize = self.images.iter().map(|image| image.bytes.len()).sum();
-            if total > MCP_IMAGE_BYTES {
+            let Some(remaining) = *image_budget else {
+                return;
+            };
+            *image_budget = remaining.checked_sub(artifact.bytes.len());
+            if image_budget.is_some() {
+                self.images.push(artifact);
+            } else {
                 self.images.clear();
                 self.fail(&format!(
                     "the images come to more than {} MiB. Ask for smaller ones (size, step) or save them instead",
@@ -102,26 +109,6 @@ impl CommandOutput {
     }
 }
 
-/// Indented JSON without the white space between its tokens: an agent pays
-/// for every character of a tool's answer.
-fn compact(json: &str) -> String {
-    let mut out = String::with_capacity(json.len() / 2);
-    let (mut quoted, mut escaped) = (false, false);
-    for c in json.chars() {
-        if quoted || !c.is_ascii_whitespace() {
-            out.push(c);
-        }
-        if escaped {
-            escaped = false;
-        } else if c == '"' {
-            quoted = !quoted;
-        } else if quoted && c == '\\' {
-            escaped = true;
-        }
-    }
-    out
-}
-
 /// MCP refuses images that add up to more than this.
 const MCP_IMAGE_BYTES: usize = 8 << 20;
 
@@ -129,11 +116,61 @@ const MCP_IMAGE_BYTES: usize = 8 << 20;
 /// `./inline` names a file called inline.
 pub const INLINE: &str = "inline";
 
-/// Which front end receives a product. They differ only for [`Target::Inline`].
+/// Which front end receives a product and formats JSON for display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Frontend {
     Cli,
     Mcp,
+}
+
+impl Frontend {
+    /// Serialize in the report type's field order.
+    pub fn json(self, data: &impl serde::Serialize) -> Result<String> {
+        match self {
+            Self::Cli => {
+                let mut text = serde_json::to_string_pretty(data)?;
+                text.push('\n');
+                Ok(text)
+            }
+            Self::Mcp => Ok(serde_json::to_string(data)?),
+        }
+    }
+}
+
+/// Who uses a command's report.
+#[derive(Clone, Copy)]
+pub enum ReportTarget {
+    Display(Frontend),
+    Script,
+}
+
+impl ReportTarget {
+    pub fn report(
+        self,
+        data: &impl serde::Serialize,
+        json: bool,
+        human: impl FnOnce() -> String,
+    ) -> Result<Outcome> {
+        let text = |frontend: Frontend| {
+            if json {
+                frontend.json(data)
+            } else {
+                Ok(human())
+            }
+        };
+        match self {
+            Self::Display(frontend) => Ok(Outcome::text(text(frontend)?)),
+            Self::Script => Ok(Outcome::new(
+                Product::Data {
+                    value: serde_json::to_value(data)?,
+                    // A failed script tool includes its report text in ToolError.
+                    text: text(Frontend::Cli)?,
+                },
+                "",
+                0,
+            )),
+        }
+    }
 }
 
 /// What one command made, before anything is written.
@@ -149,14 +186,12 @@ pub struct Outcome {
 #[derive(Debug, Clone)]
 pub enum Product {
     Nothing,
-    /// A report for a person.
+    /// Display text, including serialized JSON.
     Text(String),
-    /// Machine-readable data. `text` is how it is printed: a report, or when
-    /// `json` the data itself, indented on the CLI and compact over MCP.
+    /// A script tool's data and the report text used in errors.
     Data {
         value: Value,
         text: String,
-        json: bool,
     },
     /// A file the command made but did not write.
     File {
@@ -280,44 +315,6 @@ impl Outcome {
         Self::new(Product::Nothing, stderr, code)
     }
 
-    /// Data printed as indented JSON in the field order of `data`'s own type.
-    pub fn serialized(data: &impl serde::Serialize) -> Result<Self> {
-        let mut text = serde_json::to_string_pretty(data)?;
-        text.push('\n');
-        let value = serde_json::to_value(data)?;
-        Ok(Self::new(
-            Product::Data {
-                value,
-                text,
-                json: true,
-            },
-            "",
-            0,
-        ))
-    }
-
-    /// `data` as JSON when `json`, else `human` text with the same value
-    /// behind it for scripts.
-    pub fn report(
-        data: &impl serde::Serialize,
-        json: bool,
-        human: impl FnOnce() -> String,
-    ) -> Result<Self> {
-        if json {
-            Self::serialized(data)
-        } else {
-            Ok(Self::new(
-                Product::Data {
-                    value: serde_json::to_value(data)?,
-                    text: human(),
-                    json: false,
-                },
-                "",
-                0,
-            ))
-        }
-    }
-
     pub fn file(
         name: impl Into<String>,
         media: MediaType,
@@ -371,7 +368,7 @@ impl Outcome {
             code: self.code,
             images: Vec::new(),
         };
-        output.take(self.product, frontend);
+        output.take(self.product, frontend, &mut Some(MCP_IMAGE_BYTES));
         output
     }
 }
@@ -548,15 +545,37 @@ mod tests {
     }
 
     #[test]
-    fn json_is_indented_on_the_cli_and_compact_over_mcp() {
-        let data = serde_json::json!({"a b": ["x \" { , \\", 1.5], "c": {"d": null}});
-        let print = |frontend| Outcome::serialized(&data).unwrap().deliver(frontend).stdout;
+    fn reports_keep_typed_field_order_in_cli_and_mcp_json() {
+        #[derive(serde::Serialize)]
+        struct Report {
+            z: &'static str,
+            a: [f64; 1],
+        }
+        let data = Report {
+            z: "x \" { , \\",
+            a: [1.5],
+        };
+        let print = |frontend| {
+            ReportTarget::Display(frontend)
+                .report(&data, true, || unreachable!())
+                .unwrap()
+                .deliver(frontend)
+                .stdout
+        };
         let (cli, mcp) = (print(Frontend::Cli), print(Frontend::Mcp));
         assert_eq!(
             cli,
             format!("{}\n", serde_json::to_string_pretty(&data).unwrap())
         );
-        assert_eq!(mcp, serde_json::to_string(&data).unwrap());
+        assert_eq!(mcp, r#"{"z":"x \" { , \\","a":[1.5]}"#);
+        let script = ReportTarget::Script
+            .report(&data, true, || unreachable!())
+            .unwrap();
+        let Product::Data { value, text } = script.product else {
+            panic!("expected structured data");
+        };
+        assert_eq!(value, serde_json::from_str::<Value>(&mcp).unwrap());
+        assert_eq!(text, cli);
     }
 
     #[test]
@@ -573,5 +592,28 @@ mod tests {
         let inline = Outcome::file("x.png", MediaType::Png, vec![1, 2], Target::Inline)
             .deliver(Frontend::Mcp);
         assert_eq!(inline.images.len(), 1);
+    }
+
+    #[test]
+    fn exceeding_the_inline_image_budget_discards_all_images_once() {
+        let png = |len| {
+            Outcome::file("preview.png", MediaType::Png, vec![0; len], Target::Inline).product
+        };
+        let exact =
+            Outcome::new(Product::Many(vec![png(MCP_IMAGE_BYTES)]), "", 0).deliver(Frontend::Mcp);
+        assert_eq!(exact.images.len(), 1);
+
+        let items = vec![
+            png(MCP_IMAGE_BYTES),
+            Product::Many(vec![png(1), png(MCP_IMAGE_BYTES + 1)]),
+            png(1),
+            Product::Text("report".into()),
+        ];
+        let exceeded = Outcome::new(Product::Many(items), "", 0).deliver(Frontend::Mcp);
+        assert_eq!(exceeded.code, 1);
+        assert!(exceeded.images.is_empty());
+        assert_eq!(exceeded.stderr.lines().count(), 1);
+        assert!(exceeded.stderr.contains("more than 8 MiB"));
+        assert_eq!(exceeded.stdout, "report");
     }
 }

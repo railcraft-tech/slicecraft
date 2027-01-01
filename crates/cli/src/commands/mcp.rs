@@ -1,7 +1,8 @@
 //! `slicecraft mcp` speaks MCP on standard input and output.
 //! Each tool call carries its own `cwd`. The process directory stays put.
 
-use std::sync::Arc;
+use std::fmt::Write as _;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -9,26 +10,24 @@ use base64::Engine as _;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     JsonObject, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
-    ServerCapabilities, ServerConfig, ToolAnnotations,
+    ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 use slicecraft_application::task::Task;
+use tokio::sync::{oneshot, watch};
 
 use super::files::Files;
 use super::output::{CommandOutput, Frontend};
-use super::progress::Throttle;
+use super::progress::forward_progress;
 use super::tools;
 
-pub const INSTRUCTIONS: &str = "slicecraft prepares 3D prints. Every tool needs cwd, an absolute working directory; relative paths and slicecraft.yaml are resolved from it.\n\
-Resin (Elegoo Saturn 4 Ultra 16K by default): mesh_info to check a model, resin_slice to make a .goo, resin_info and resin_layer (output inline) to check the result, resin_edit to change exposure or waits; resin_supports puts a model on supports, and resin_project writes a CHITUBOX project (.chitubox: models placed, supports as CHITUBOX supports) with a CHITUBOX profile (.cfgx) holding the print settings, to open and print in CHITUBOX.\n\
-FDM multi-colour (Elegoo Centauri Carbon 2, 4 CANVAS slots): fdm_project builds an OrcaSlicer/ElegooSlicer 3MF (NAME=a.stl@1 + b.stl@2 makes one object of co-registered parts; nozzle picks stock presets; template copies a user's settings), fdm_settings re-applies settings to a project, fdm_edit renames, retypes, adds and removes parts and sets per-object settings, fdm_assign changes slots, fdm_paint paints with a list of ops in one call (bands, boxes, spheres, capsules, polygons or label pictures drawn in a front/back/left/right/top/bottom view on what that view sees, shells, bucket fills, recolouring, despeckle), fdm_settings supports and fdm_paint supports enforce/block control where the slicer puts supports (mesh_info and mesh_render show overhangs), fdm_info reads a project with its key settings and warnings, fdm_slice slices it with the installed slicer and reports time, filament per slot, and support grams, fdm_islands checks every layer of the G-code for pieces printed in the air, and fdm_layer shows one layer with its line kinds and separate pieces.\n\
-Models: library_search finds models across Printables, MakerWorld, Thingiverse, Cults3D, a PrintStash server, and the user's Meshy tasks; library_files shows one (page URL or PROVIDER:ID) with its attributes, print details, and files; library_fetch downloads its model files (STL, 3MF, OBJ, STEP, ...) to work on; library_providers says which credentials are set.\n\
-Orientation: mesh_transform rotates, moves, mirrors, centres, and drops a model onto the bed (steps such as rotate=90,0,0 and drop); mesh_convert writes STL as 3MF and back, or one part alone.\n\
-Size: mesh_size gives a model's, objects', and parts' dimensions in mm, whether it fits the printer, and the largest scale that does, in well under a second; mesh_scale makes a model, or objects or parts of a project, a given factor, height, width, depth, longest side, or fit (a box or the bed), keeping proportions.\n\
-Pictures: mesh_render, resin_layer, resin_preview, and fdm_layer with output inline return images you can look at; check a model before slicing. mesh_render prints its frame (mm per pixel), draws a mm grid, and previews paint ops.\n\
-Tools never change their input file: give a new output (fdm_thumbnail is the exception: it edits the G-code it is given). script_run chains tools in one call and can keep a project in memory between them (output mem:NAME, then fdm_save once); script_reference lists every script function; with object NAME, its arguments and the fields of its results.";
+pub const INSTRUCTIONS: &str = "slicecraft prepares resin and FDM prints. Every call needs an absolute cwd for relative paths and slicecraft.yaml. \
+Use new output paths for edits; fdm_thumbnail edits its G-code in place. \
+Image tools accept output: inline. With format: json, read data in the first text block and any notes in the next. \
+Use script_run to batch tools and keep intermediate projects in mem:NAME until fdm_save. \
+Use script_reference with object for one tool's arguments and return fields.";
 
 pub fn serve() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -55,26 +54,7 @@ impl ServerHandler for Server {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let listed = tools()
-            .iter()
-            .map(|tool| {
-                let mut listed = rmcp::model::Tool::new(
-                    tool.name,
-                    tool.description,
-                    Arc::new(object_schema(&tool.input_schema)),
-                );
-                listed.annotations = Some(
-                    ToolAnnotations::new()
-                        .read_only(tool.read_only)
-                        // Every tool that writes can replace the file its
-                        // output names.
-                        .destructive(!tool.read_only)
-                        .open_world(tool.open_world),
-                );
-                listed
-            })
-            .collect();
-        Ok(ListToolsResult::with_all_items(listed))
+        Ok(ListToolsResult::with_all_items(listed_tools().to_vec()))
     }
 
     async fn call_tool(
@@ -98,43 +78,73 @@ impl ServerHandler for Server {
         // the tool runs, so a client waiting on a long one hears from it.
         let (task, forward) = match context.meta.get_progress_token() {
             Some(token) => {
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let (updates, receiver) = watch::channel(String::new());
+                let (finish, finished) = oneshot::channel();
                 let peer = context.peer.clone();
+                let cancelled = context.ct.clone();
                 let forward = tokio::spawn(async move {
                     let mut n = 0.0;
-                    while let Some(message) = rx.recv().await {
+                    let send = |message| {
                         n += 1.0;
-                        let _ = peer
-                            .notify_progress(
-                                ProgressNotificationParam::new(token.clone(), n)
-                                    .with_message(message),
-                            )
-                            .await;
+                        let peer = peer.clone();
+                        let update =
+                            ProgressNotificationParam::new(token.clone(), n).with_message(message);
+                        async move { peer.notify_progress(update).await.is_ok() }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => {}
+                        _ = forward_progress(receiver, finished, Duration::from_secs(1), send) => {}
                     }
                 });
-                let throttle = Throttle::new(Duration::from_secs(1));
                 let task = task.heard_by(Arc::new(move |p| {
-                    if throttle.passes(&p) {
-                        let _ = tx.send(p.to_string());
-                    }
+                    updates.send_modify(|message| {
+                        message.clear();
+                        write!(message, "{p}").expect("writing to a String is infallible");
+                    });
                 }));
-                (task, Some(forward))
+                (task, Some((finish, forward)))
             }
             None => (task, None),
         };
-        let output = match tokio::task::spawn_blocking(move || {
-            run(&args, &Files::DISK.for_task(task)).deliver(Frontend::Mcp)
+        let result = tokio::task::spawn_blocking(move || {
+            let output = match task.check() {
+                Ok(()) => run(&args, &Files::MCP.for_task(task)).deliver(Frontend::Mcp),
+                Err(err) => CommandOutput::error(1, format!("slicecraft: {err}\n")),
+            };
+            tool_result(output)
         })
         .await
-        {
-            Ok(output) => output,
-            Err(err) => CommandOutput::error(1, format!("slicecraft: {err}\n")),
-        };
-        if let Some(forward) = forward {
+        .unwrap_or_else(|err| tool_error(format!("slicecraft: {err}\n")));
+        if let Some((finish, forward)) = forward {
+            let _ = finish.send(());
             let _ = forward.await;
         }
-        Ok(tool_result(output).into())
+        Ok(result.into())
     }
+}
+
+fn listed_tools() -> &'static [Tool] {
+    static LISTED: OnceLock<Vec<Tool>> = OnceLock::new();
+    LISTED.get_or_init(|| {
+        tools()
+            .iter()
+            .map(|tool| {
+                let mut listed = Tool::new(
+                    tool.name,
+                    tool.description,
+                    Arc::new(object_schema(&tool.input_schema)),
+                );
+                listed.annotations = Some(
+                    ToolAnnotations::new()
+                        .read_only(tool.read_only)
+                        .destructive(!tool.read_only)
+                        .open_world(tool.open_world),
+                );
+                listed
+            })
+            .collect()
+    })
 }
 
 fn object_schema(value: &Value) -> JsonObject {
@@ -143,7 +153,7 @@ fn object_schema(value: &Value) -> JsonObject {
 
 fn tool_result(output: CommandOutput) -> CallToolResult {
     // The data and the notes are separate blocks, so JSON stays JSON.
-    let mut content: Vec<ContentBlock> = [&output.stdout, &output.stderr]
+    let mut content: Vec<ContentBlock> = [output.stdout, output.stderr]
         .into_iter()
         .filter(|text| !text.is_empty())
         .map(ContentBlock::text)
@@ -154,7 +164,7 @@ fn tool_result(output: CommandOutput) -> CallToolResult {
             code => format!("exit {code}\n"),
         }));
     }
-    for image in &output.images {
+    for image in output.images {
         let data = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
         content.push(ContentBlock::image(data, "image/png"));
     }

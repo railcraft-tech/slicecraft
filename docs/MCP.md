@@ -1,6 +1,10 @@
 # MCP
 
-`slicecraft mcp` serves every command as an MCP tool on standard input and output. Every tool requires `cwd`, an absolute working directory; relative paths and `slicecraft.yaml` are resolved from it. Read-only tools carry `readOnlyHint`, and tools that talk to the internet `openWorldHint`. A cancelled call stops its work; a call with a `progressToken` gets progress notifications. With `format: "json"` a result is compact JSON and nothing else. Pictures come back as image content when `output` is `inline`.
+`slicecraft mcp` serves tools on standard input and output. Every tool requires an absolute working directory in `cwd`. Relative paths and [project configuration](user-guide/configuration.md) are resolved from there.
+
+With `format: "json"`, reports use compact JSON in a text block. Any notes appear in a separate text block. Use `output: "inline"` for image content. If the total PNG size exceeds 8 MiB, the response reports an error and omits the images.
+
+Long-running commands check for cancellation during work. For calls with a `progressToken`, the server keeps the latest progress message and sends updates at most once per second during work. A final pending update is sent before the result. Tool annotations mark read-only tools and tools that contact external services.
 
 ```json
 { "mcpServers": { "slicecraft": { "command": "/path/to/slicecraft", "args": ["mcp"] } } }
@@ -38,7 +42,7 @@
 | `fdm_save` | no | Write a project to a file: in scripts a memory project `mem:NAME`; `compression` normal, fast, stored |
 | `fdm_slice` | no | Slice with the installed ElegooSlicer/OrcaSlicer: G-code with thumbnail, time, filament per slot, grams of supports and metres per slot, slicer warnings, and a warning when the slicer's window would open the project with other settings |
 | `fdm_layer` | no (writes the PNG unless `output` is `inline`) | One layer of G-code, by `index` (negative from the top) or height `z`: a picture with lines as wide as printed, in slot colours, line kinds, or separate pieces (`show`); length, width, and grams per kind and slot; the pieces the print is in and which rest on nothing; travels and retractions |
-| `fdm_islands` | yes | Every layer of G-code checked in one reading for pieces printed in the air: layer, place, slots, and the volume that hangs on each, the most first; in how many layers the print is split, and in how many the nozzle travels without filament |
+| `fdm_islands` | yes | Check G-code for unsupported pieces ranked by hanging volume. `limit` caps the number of details, with `0` for totals only. The totals cover every layer. |
 | `fdm_thumbnail` | no | 144 x 144 PNG block into G-code (edits that file) |
 | `script_run` | no | Rhai with every other tool as a function |
 | `script_list` | yes | Scripts named in `slicecraft.yaml` |

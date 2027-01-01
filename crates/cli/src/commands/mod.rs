@@ -136,7 +136,7 @@ pub fn tools() -> &'static [Tool] {
 }
 
 fn format_property() -> Value {
-    json!({"type": "string", "enum": ["human", "json"], "description": "human prints a report, json the same data. Defaults to human; scripts get json."})
+    json!({"type": "string", "enum": ["human", "json"], "description": "Default: human. Scripts use json."})
 }
 
 fn set_property() -> Value {
@@ -144,7 +144,7 @@ fn set_property() -> Value {
 }
 
 fn image_output(default: &str) -> Value {
-    json!({"type": "string", "description": format!("PNG path relative to cwd, or inline to get the picture in the response. Defaults to {default}.")})
+    json!({"type": "string", "description": format!("PNG path or inline. Default: {default}.")})
 }
 
 /// One `fdm_paint` op. `mesh_render` `paint` takes the same, and refers to it.
@@ -208,15 +208,15 @@ fn registry() -> Vec<Tool> {
     vec![
         tool! {
             name: "printers_list",
-            description: "List the printers slicecraft knows: the built-in ones and those under printers in slicecraft.yaml (source: project). Resin: LCD size, file formats; FDM: build volume, filament slots.",
+            description: "List built-in and project printers with resin LCD and format details, or FDM build volume and slots.",
             read_only: true,
             returns: Returns::Data(data::<Vec<slicecraft_domain::printer::Printer>>),
             input_schema: schema(json!({"format": format_property()}), &[]),
-            run: |cwd, _, args: printers::ListArgs| printers::list(cwd, &args),
+            run: |cwd, files, args: printers::ListArgs| printers::list(cwd, files, &args),
         },
         tool! {
             name: "printers_show",
-            description: "Show one printer, built in or from slicecraft.yaml: LCD resolution and pixel pitch, file formats, machine name, tilt vat, or FDM volume, nozzles, filament slots, slicer preset names, thumbnails, and keep-out areas.",
+            description: "Show one printer's full definition, including slicer presets and keep-out areas.",
             read_only: true,
             returns: Returns::Data(data::<slicecraft_domain::printer::Printer>),
             input_schema: schema(
@@ -226,19 +226,19 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["id"],
             ),
-            run: |cwd, _, args: printers::ShowArgs| printers::show(cwd, &args),
+            run: |cwd, files, args: printers::ShowArgs| printers::show(cwd, files, &args),
         },
         tool! {
             name: "library_providers",
-            description: "The online model libraries slicecraft downloads from (printables, makerworld, thingiverse, cults3d, meshy, printstash): each one's API address, what its credentials open, and which are set (environment SLICECRAFT_<PROVIDER>_<FIELD> or the secrets file), never their values.",
+            description: "List model libraries, their API addresses and credential status.",
             read_only: true,
             returns: Returns::Data(data::<Vec<slicecraft_application::library::ProviderReport>>),
             input_schema: schema(json!({"format": format_property()}), &[]),
-            run: |cwd, _, args: library::ProvidersArgs| library::providers(cwd, &args),
+            run: |cwd, files, args: library::ProvidersArgs| library::providers(cwd, files, &args),
         },
         tool! {
             name: "library_search",
-            description: "Search online model libraries for models matching words, all providers at once: Printables, MakerWorld, Thingiverse, Cults3D, a PrintStash server, and the user's own Meshy tasks. Each hit has PROVIDER:ID for library_files and library_fetch, title, author, page, thumbnail, and what the provider tells in a search (licence, size in mm, likes, downloads, price). Providers lacking a credential are skipped and say which; one failing provider is listed in errors, not fatal.",
+            description: "Search online model libraries in parallel. Use each hit's PROVIDER:ID with library_files or library_fetch. Reports skipped providers and per-provider errors.",
             read_only: true,
             open_world: true,
             returns: Returns::Data(data::<slicecraft_application::library::SearchReport>),
@@ -251,11 +251,11 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["query"],
             ),
-            run: |cwd, _, args: library::SearchArgs| library::search(cwd, &args),
+            run: |cwd, files, args: library::SearchArgs| library::search(cwd, files, &args),
         },
         tool! {
             name: "library_files",
-            description: "A model in an online library with its attributes and files: title, author, licence, page, thumbnail, size in mm, likes, downloads, price, description, tags, and print details where the provider gives them (layer height, nozzle, infill, supports, parts, print time, filament grams, materials, printer; per MakerWorld print profile too); each file's name and size. Takes a page URL (printables.com/model/..., makerworld.com/.../models/..., thingiverse.com/thing:..., cults3d.com/.../3d-model/..., a PrintStash /models/N) or PROVIDER:ID (meshy:TASK_ID). Printables and MakerWorld list without credentials.",
+            description: "Show a model's metadata, print profiles and downloadable files. Printables and MakerWorld listing needs no credentials.",
             read_only: true,
             open_world: true,
             returns: Returns::Data(data::<slicecraft_application::ports::RemoteModel>),
@@ -267,11 +267,11 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["model"],
             ),
-            run: |cwd, _, args: library::FilesArgs| library::files(cwd, &args),
+            run: |cwd, files, args: library::FilesArgs| library::files(cwd, files, &args),
         },
         tool! {
             name: "library_fetch",
-            description: "Download a model's files from an online library into a directory: by default every model file, mesh or CAD (STL, 3MF, OBJ with MTL, AMF, PLY, GLB, glTF, FBX, STEP, IGES, ...); file patterns pick others (zip, G-code). Reports each file's path and whether slicecraft's tools read it (STL, 3MF), for mesh_info, resin_slice, or fdm_project next. Downloads need the provider's credentials (library_providers).",
+            description: "Download a model's mesh or CAD files. Reports paths and whether slicecraft can read them. Check required credentials with library_providers.",
             read_only: false,
             open_world: true,
             returns: Returns::Data(data::<slicecraft_application::library::FetchReport>),
@@ -284,11 +284,11 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["model"],
             ),
-            run: |cwd, files, args: library::FetchArgs| library::fetch(cwd, files.task(), &args),
+            run: |cwd, files, args: library::FetchArgs| library::fetch(cwd, files, &args),
         },
         tool! {
             name: "mesh_info",
-            description: "Size, bounds, volume, area, triangle count, and whether an STL or 3MF is closed (open, non-manifold, flipped edges, shells), per object; its shells with bounds; its overhangs: faces that need supports and points that start in mid-air; and with cavities, empty space closed in on every side that traps resin.",
+            description: "Inspect an STL or 3MF for dimensions, topology, shells and overhangs. Optionally check for resin-trapping cavities.",
             read_only: true,
             returns: Returns::Data(data::<slicecraft_application::mesh::SceneReport>),
             input_schema: schema(
@@ -306,7 +306,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "mesh_size",
-            description: "Width, depth, and height of an STL or 3MF in mm: the whole model, each object (with the scale the slicer shows for it), and each part. Says whether it fits a printer and the largest uniform scale that does. Fast: reads vertices only, without checking the mesh.",
+            description: "Read dimensions of a model, its objects and parts. Reports printer fit and largest uniform scale. Reads vertices only.",
             read_only: true,
             returns: Returns::Data(data::<slicecraft_application::mesh::SizeReport>),
             input_schema: schema(
@@ -321,7 +321,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "mesh_scale",
-            description: "Make a model, or objects or parts of a project, larger or smaller, keeping proportions, and write a new file. Give exactly one size: scale (1.5, 150%, or X,Y,Z factors), width, depth, height, longest (mm), or fit (a box X,Y,Z in mm, or bed). Objects scale through their transform, so the slicer shows the scale, paint stays in place, and what stood on the bed stays on the bed. target picks objects or parts, each scaled alone (together: as a group); none scales the whole model. Refuses a model with resin supports as a whole and slice files.",
+            description: "Resize a model, objects or parts while preserving paint. Give exactly one of scale, width, depth, height, longest or fit. Whole models default to a bottom pivot. Whole-model resizing rejects resin supports.",
             read_only: false,
             returns: Returns::Data(data::<slicecraft_application::mesh::ScaleReport>),
             input_schema: schema(
@@ -347,7 +347,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "mesh_transform",
-            description: "Scale, rotate, mirror, move, centre, or drop an STL or 3MF onto the bed, in the order given, and write a new file; reports its size (mesh_info checks whether it is closed). 3MF keeps objects, parts, and slicer metadata. For sizes in mm, one object or part, or fitting a printer, use mesh_scale.",
+            description: "Apply ordered transforms to an STL or 3MF while preserving 3MF project structure. Reports size. Use mesh_scale for printer fit or individual parts.",
             read_only: false,
             returns: Returns::Data(data::<slicecraft_application::mesh::SizeReport>),
             input_schema: schema(
@@ -363,7 +363,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "mesh_convert",
-            description: "Convert between STL and 3MF, or export one part. STL merges the printed parts of every object (an error when there are none); 3MF keeps objects, parts, and slicer metadata. part writes one object or part alone, any type, in plate or source coordinates. Reports the size.",
+            description: "Convert STL and 3MF or export one part. Whole-model STL merges printable parts. 3MF preserves project structure.",
             read_only: false,
             returns: Returns::Data(data::<slicecraft_application::mesh::SizeReport>),
             input_schema: schema(
@@ -381,7 +381,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "mesh_render",
-            description: "A shaded picture of an STL or 3MF from iso, top, bottom, front, back, left, or right. A project 3MF is drawn in its filament colours (objects, parts, and paint by slot), so slot assignments can be checked; modifiers and blockers are not drawn. The notes print the frame (mm per pixel and the corner's coordinates), which origin and mm_per_px can fix, and which fdm_paint frame takes for polygons and label pictures in pixels. grid draws labelled millimetre lines; paint previews fdm_paint ops. With output inline the PNG comes back in the response.",
+            description: "Render a shaded model in filament colours, optionally showing paint or overhangs. Notes report the frame used by fdm_paint pixel selections.",
             read_only: false,
             returns: Returns::Picture,
             input_schema: schema(
@@ -403,7 +403,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "resin_slice",
-            description: "Slice an STL or 3MF for a resin printer into .goo (CHITUBOX .ctb is not supported: use resin_project to print from CHITUBOX). The model is centred on the plate and dropped to Z = 0 unless keep_position. Anti-aliased, multi-threaded, streamed layer by layer. Does not add supports.",
+            description: "Slice an STL or 3MF to .goo, optionally adding supports. Use resin_project to print from CHITUBOX.",
             read_only: false,
             returns: Returns::Data(data::<resin::SliceReport>),
             input_schema: schema(
@@ -425,7 +425,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "resin_islands",
-            description: "Slice a model and list the islands: regions of a layer with nothing under them in the layer below, which start in mid-air and need a support. Run it on a model to see what needs holding, or on a model with supports (resin_supports output) to check nothing was missed.",
+            description: "Slice a model to find unsupported regions. Use on a bare or supported model to check where supports are still needed.",
             read_only: true,
             returns: Returns::Data(data::<slicecraft_application::resin::islands::IslandReport>),
             input_schema: schema(
@@ -441,7 +441,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "resin_supports",
-            description: "Add resin supports and write the supported model (3MF, STL, or in scripts mem:NAME): the model is centred and lifted above a pad, support points go where it starts in mid-air (local minima, and islands found by slicing) and over its overhangs, each gets a head whose thin tip touches the model, and a tree of branches joins them down to the pad, stepping around the model or standing on it where nothing else reaches. Slicing the result checks that no island is left. Look at it with mesh_render, then resin_slice it.",
+            description: "Lift a model and add a pad and tree supports. Checks the supported result for islands.",
             read_only: false,
             returns: Returns::Data(data::<slicecraft_application::resin::supports::SupportReport>),
             input_schema: schema(
@@ -464,7 +464,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "resin_project",
-            description: "Write a CHITUBOX project (.chitubox) to open in CHITUBOX and print: every printed object a model where it is on the plate (centred unless keep_position), and slicecraft's supports (resin_supports output, or supports here) as CHITUBOX supports, each model with its own: tips, pillars, joints, bases, and the pad as a raft. CHITUBOX projects hold no print settings, so beside it goes a CHITUBOX profile (.cfgx) made from the installed CHITUBOX's profile for the printer with slicecraft's settings as material 'slicecraft', to import once with Settings > Import Profile. Never changes CHITUBOX's own files.",
+            description: "Write a CHITUBOX project with native supports and a .cfgx profile. Import that profile in CHITUBOX to use the slicecraft material settings.",
             read_only: false,
             returns: Returns::Data(data::<resin::ProjectReport>),
             input_schema: schema(
@@ -489,7 +489,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "resin_info",
-            description: "Read a .goo file: printer, resolution, layer count, exposure, waits, lift, anti-aliasing, print time, and resin volume. layers adds a per-layer table.",
+            description: "Read a .goo print's machine, settings, time and resin volume.",
             read_only: true,
             returns: Returns::Data(data::<resin::InfoReport>),
             input_schema: schema(
@@ -500,7 +500,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["input"],
             ),
-            run: |cwd, _, args: resin::InfoArgs| resin::info(cwd, &args),
+            run: |cwd, files, args: resin::InfoArgs| resin::info(cwd, files, &args),
         },
         tool! {
             name: "resin_layer",
@@ -536,7 +536,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "resin_edit",
-            description: "Write a copy of a .goo with changed settings (exposure, waits, bottom layers, PWM, ...). Layers are re-encoded one at a time; layer_height cannot change.",
+            description: "Copy a .goo with changed print settings. Layer height stays fixed.",
             read_only: false,
             returns: Returns::Data(data::<slicecraft_domain::resin::SliceSummary>),
             input_schema: schema(
@@ -564,11 +564,11 @@ fn registry() -> Vec<Tool> {
                 }),
                 &[],
             ),
-            run: |cwd, _, args: resin::SettingsArgs| resin::settings_list(cwd, &args),
+            run: |cwd, files, args: resin::SettingsArgs| resin::settings_list(cwd, files, &args),
         },
         tool! {
             name: "fdm_project",
-            description: "Build an OrcaSlicer/ElegooSlicer project 3MF for a multi-filament FDM printer (Centauri Carbon 2 with CANVAS, 4 slots). Each input is an object; NAME=PART + PART makes one object of co-registered parts (inlays, modifiers, support blockers), each on its own slot. A slicer-saved 3MF keeps its objects, parts, slots, part types, and per-object settings. Settings come from template, else from the input project, else from the installed slicer's stock presets for nozzle and process. Objects are arranged on the bed as whole objects. The report lists key settings and warnings (floating, off the bed, overlapping, slots without filament).",
+            description: "Build an OrcaSlicer/ElegooSlicer 3MF, arranging objects and preserving parts, slots and overrides. Use a template, or pick stock presets with nozzle or process. Otherwise keep settings from exactly one configured input, falling back to stock.",
             read_only: false,
             returns: Returns::Data(data::<fdm::ProjectReport>),
             input_schema: schema(
@@ -611,7 +611,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "fdm_settings",
-            description: "Give an existing project 3MF other slicer settings, keeping its objects, parts, slots, part types, paint, and per-object settings: from a template project, from the installed slicer's stock presets (nozzle, process), new filaments, single settings with set, or supports (type, angle, from the bed only, support and interface slots). The report's changes lists every setting that now differs from the presets. set spiral_mode=1 is enough for vase mode. The prime tower is moved onto free bed when it would leave it.",
+            description: "Apply slicer or support settings to a project 3MF while preserving geometry and per-object overrides. Reports changes from presets and repositions an off-bed prime tower.",
             read_only: false,
             returns: Returns::Data(data::<fdm::ProjectReport>),
             input_schema: schema(
@@ -637,7 +637,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "fdm_info",
-            description: "Read a project 3MF: key slicer settings (nozzle, layer height, walls, infill, supports, prime tower, ironing, bed), every setting that differs from the presets (changes), filament slots, objects and parts with their slots, types, and per-object settings, painted triangles, and warnings. diff lists the settings that differ from another project.",
+            description: "Inspect a project 3MF's settings, changes from presets, slots, objects, parts, paint and warnings.",
             read_only: true,
             returns: Returns::Data(data::<fdm::ProjectReport>),
             input_schema: schema(
@@ -652,7 +652,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "fdm_edit",
-            description: "Edit a project 3MF's objects and parts and write a new file: rename, change a part's type (modifier, support blocker, ...), set per-object or per-part settings (supports or ironing on one object), add parts from files where they are, remove parts or objects. Targets are OBJECT or OBJECT/PART by index or name, as fdm_info lists them. Renames apply first, and other targets may use the old or the new names; removals apply last.",
+            description: "Rename objects or parts, change part types, set local overrides, add parts or remove objects or parts. Renames run first and removals last. Use fdm_info for target names.",
             read_only: false,
             returns: Returns::Data(data::<fdm::ProjectReport>),
             input_schema: schema(
@@ -688,7 +688,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "fdm_paint",
-            description: "Paint a project 3MF's triangles with filament slots, as the slicer's colour painting does, and write a new file. ops is a list applied in order (later over earlier) in one read and one write: height bands, boxes, spheres, capsules, polygons drawn in a front/back/left/right/top/bottom view painting only what that view sees, label pictures (a PNG over a mesh_render frame, colour to slot), shells, bucket fills, recolouring (only, except), erasing (slot 0), and clean-up (despeckle, grow, shrink). Triangles crossing a region's edge are split in the paint code along it, also over earlier paint. slot with z, box, or facing is one op without ops. In scripts input and output may be a memory project mem:NAME, and the same one.",
+            description: "Paint a project 3MF's filament slots, supports or seams. Applies ops in order in one read and write, splitting triangles at selection boundaries.",
             read_only: false,
             returns: Returns::Data(data::<slicecraft_application::fdm::PaintReport>),
             input_schema: schema(
@@ -710,7 +710,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "fdm_save",
-            description: "Write a project to a file: in scripts a memory project mem:NAME (plate pictures, slicer metadata, compression), or copy any project 3MF. compression fast writes several times faster and about twice as big.",
+            description: "Save a script's mem: project or copy a project 3MF. Fast compression trades file size for write speed.",
             read_only: false,
             returns: Returns::Text,
             input_schema: schema(
@@ -725,7 +725,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "fdm_slice",
-            description: "Slice a project 3MF with the installed ElegooSlicer or OrcaSlicer, headless, into G-code with the printer's thumbnail (144 x 144 on the Centauri Carbon 2). Reports print time, layers, filament per slot in grams and metres, filament changes, and the slicer's warnings. It slices the project's own values; the slicer's window takes a value only when the project lists it as changed, which every slicecraft write does, and a warning names settings the project does not list. Use it to check a project before printing.",
+            description: "Slice a 3MF headlessly with ElegooSlicer or OrcaSlicer. Writes G-code with thumbnail and reports time, estimated filament and preset discrepancies.",
             read_only: false,
             returns: Returns::Data(data::<fdm::SliceReport>),
             input_schema: schema(
@@ -742,7 +742,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "fdm_layer",
-            description: "One layer of sliced G-code: a picture from above with every line as wide as it is printed, and the facts: lines by kind (Outer wall, Sparse infill, Support, ...) and slot with length, width, and grams, the separate pieces the print is in at that height, which of them rest on nothing in the layer below, travels, and retractions. Lines touch when their widths meet, so pieces with one entry means the layer holds together. Use it after fdm_slice to check thin or painted details, bridges, and first layers. The picture is framed on the print; origin and mm_per_px look closer or elsewhere.",
+            description: "Show one G-code layer from above at extrusion width. Reports line groups, connected pieces, their support, travels and retractions.",
             read_only: false,
             returns: Returns::Pictured(data::<slicecraft_application::fdm::layer::LayerReport>),
             input_schema: schema(
@@ -764,12 +764,13 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "fdm_islands",
-            description: "Check every layer of sliced G-code for islands: pieces that rest on nothing in the layer below, nor on a support, so that they are printed in the air. Each has its layer, place, and the volume that hangs on it before it joins the rest of the print, the most first: 1 mm³ or more needs a support or a changed model, less is a crumb or a hair. Also tells in how many layers the print is more than one piece, and in how many the nozzle travels without filament (in vase mode only the bottom layers and the last). Reads the file once, about two seconds for 100 MB. Look at a layer it names with fdm_layer show pieces.",
+            description: "Find unsupported pieces in sliced G-code, ranked by hanging volume. Reports totals for islands, split layers and travel. Inspect a piece with fdm_layer and show: pieces.",
             read_only: true,
             returns: Returns::Data(data::<slicecraft_application::fdm::islands::FdmIslandReport>),
             input_schema: schema(
                 json!({
                     "input": {"type": "string", "description": "A .gcode file from ElegooSlicer, OrcaSlicer, BambuStudio, or PrusaSlicer, for example what fdm_slice wrote."},
+                    "limit": {"type": "integer", "minimum": 0, "description": "Maximum island details (up to 100 in JSON, 12 in text). Use 0 for totals only."},
                     "format": format_property()
                 }),
                 &["input"],
@@ -818,7 +819,7 @@ fn registry() -> Vec<Tool> {
             read_only: true,
             returns: Returns::Data(data::<Vec<script::ScriptEntry>>),
             input_schema: schema(json!({"format": format_property()}), &[]),
-            run: |cwd, _, args: script::ListArgs| script::list(cwd, &args),
+            run: |cwd, files, args: script::ListArgs| script::list(cwd, files, &args),
         },
         tool! {
             name: "script_api",
@@ -833,7 +834,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "script_reference",
-            description: "What a script can use, generated from the code. Without object: the index, one line per tool function, helper, type, and data structure. With object: that entry in full, with a tool's arguments (type, required, description), the data it returns, and the fields of every structure inside it. all prints every entry in full (long); builtins adds Rhai's own library functions.",
+            description: "Script API index, or one entry's full arguments and return fields with object.",
             read_only: true,
             returns: Returns::Data(data::<crate::script::reference::Reference>),
             input_schema: schema(
@@ -845,7 +846,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &[],
             ),
-            run: |cwd, _, args: script::ReferenceArgs| script::reference(cwd, &args),
+            run: |cwd, files, args: script::ReferenceArgs| script::reference(cwd, files, &args),
         },
         tool! {
             name: "skills_install",
@@ -916,7 +917,7 @@ fn split_cwd(value: &Value) -> Result<(PathBuf, Value), Outcome> {
 fn schema(mut properties: Value, extra_required: &[&str]) -> Value {
     properties.as_object_mut().expect("schema").insert(
         "cwd".into(),
-        json!({"type": "string", "description": "Absolute working directory. Relative paths and slicecraft.yaml are resolved from here."}),
+        json!({"type": "string", "description": "Absolute working directory."}),
     );
     let mut required = vec!["cwd".to_string()];
     required.extend(extra_required.iter().copied().map(str::to_string));
@@ -1178,7 +1179,7 @@ pub(crate) mod tests {
         let out = (tool.run)(
             &json!({"cwd": &*dir, "input": "settings.3mf", "output": "vase.3mf",
                 "set": ["spiral_mode=1", "nozzle_temperature=215"], "supports": "off"}),
-            &super::Files::DISK,
+            &super::Files::MCP,
         )
         .deliver(super::output::Frontend::Mcp);
         assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
@@ -1336,7 +1337,7 @@ pub(crate) mod tests {
             if (tool.fields)().contains(&"format") {
                 args.insert("format".into(), json!("json"));
             }
-            let out = (tool.run)(&Value::Object(args), &super::Files::DISK)
+            let out = (tool.run)(&Value::Object(args), &super::Files::MCP)
                 .deliver(super::output::Frontend::Mcp);
             assert_eq!(out.code, 0, "{name}: {}{}", out.stdout, out.stderr);
             if let super::Returns::Data(schema) | super::Returns::Pictured(schema) = tool.returns {
@@ -1388,7 +1389,7 @@ resin:
             let mut args = args.as_object().unwrap().clone();
             args.insert("cwd".into(), json!(&*dir));
             args.insert("format".into(), json!("json"));
-            let out = (tool.run)(&Value::Object(args), &super::Files::DISK)
+            let out = (tool.run)(&Value::Object(args), &super::Files::MCP)
                 .deliver(super::output::Frontend::Mcp);
             assert_eq!(out.code, 0, "{name}: {}", out.stderr);
             serde_json::from_str::<Value>(&out.stdout).unwrap()
@@ -1451,7 +1452,7 @@ fdm:
             let tool = tools().iter().find(|t| t.name == name).unwrap();
             let mut args = args.as_object().unwrap().clone();
             args.insert("cwd".into(), json!(&*dir));
-            let out = (tool.run)(&Value::Object(args), &super::Files::DISK)
+            let out = (tool.run)(&Value::Object(args), &super::Files::MCP)
                 .deliver(super::output::Frontend::Mcp);
             assert_eq!(out.code, 0, "{name}: {}", out.stderr);
             out.stdout
@@ -1514,7 +1515,7 @@ fdm:
             let mut args = args.as_object().unwrap().clone();
             args.insert("cwd".into(), json!(&*dir));
             args.insert("format".into(), json!("json"));
-            (tool.run)(&Value::Object(args), &super::Files::DISK)
+            (tool.run)(&Value::Object(args), &super::Files::MCP)
                 .deliver(super::output::Frontend::Mcp)
         };
 

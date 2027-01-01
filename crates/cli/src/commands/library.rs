@@ -21,6 +21,7 @@ use slicecraft_application::task::Task;
 use slicecraft_library::Cache;
 
 use super::args::OutputFormat;
+use super::files::Files;
 use super::load_config;
 use super::output::{place, refuse_overwrite, written, Outcome};
 
@@ -185,11 +186,11 @@ fn exposed(path: &Path) -> String {
     String::new()
 }
 
-pub fn providers(cwd: &Path, args: &ProvidersArgs) -> Outcome {
+pub fn providers(cwd: &Path, files: &Files, args: &ProvidersArgs) -> Outcome {
     Outcome::from_result((|| {
         let libs = libraries(cwd, Cached::Off)?;
         let report = library::providers(&libs.all, &libs.credentials);
-        Outcome::report(&report, args.format.is_json(), || {
+        let outcome = files.report(&report, args.format.is_json(), || {
             report
                 .iter()
                 .map(|p| {
@@ -207,12 +208,12 @@ pub fn providers(cwd: &Path, args: &ProvidersArgs) -> Outcome {
                     )
                 })
                 .collect()
-        })
-        .map(|o| o.after(&libs.notes))
+        })?;
+        Ok(outcome.after(&libs.notes))
     })())
 }
 
-pub fn search(cwd: &Path, args: &SearchArgs) -> Outcome {
+pub fn search(cwd: &Path, files: &Files, args: &SearchArgs) -> Outcome {
     Outcome::from_result((|| {
         let libs = libraries(cwd, Cached::Off)?;
         let report = library::search(
@@ -223,7 +224,7 @@ pub fn search(cwd: &Path, args: &SearchArgs) -> Outcome {
             args.limit,
         )?;
         let failed = report.none_answered();
-        let outcome = Outcome::report(&report, args.format.is_json(), || {
+        let outcome = files.report(&report, args.format.is_json(), || {
             let mut out: String = report.hits.iter().map(summary_text).collect();
             if failed {
                 out += "No provider answered.\n";
@@ -245,7 +246,7 @@ pub fn search(cwd: &Path, args: &SearchArgs) -> Outcome {
     })())
 }
 
-pub fn files(cwd: &Path, args: &FilesArgs) -> Outcome {
+pub fn files(cwd: &Path, files: &Files, args: &FilesArgs) -> Outcome {
     Outcome::from_result((|| {
         let cached = if args.refresh {
             Cached::Refresh
@@ -255,7 +256,7 @@ pub fn files(cwd: &Path, args: &FilesArgs) -> Outcome {
         let libs = libraries(cwd, cached)?;
         let (library, id) = library::resolve(&libs.all, &args.model)?;
         let model = library.model(&id)?;
-        Outcome::report(&model, args.format.is_json(), || {
+        let outcome = files.report(&model, args.format.is_json(), || {
             let mut out = model_text(&model);
             for f in &model.files {
                 out += &format!(
@@ -269,12 +270,13 @@ pub fn files(cwd: &Path, args: &FilesArgs) -> Outcome {
                 }
             }
             out
-        })
-        .map(|o| o.after(&libs.notes))
+        })?;
+        Ok(outcome.after(&libs.notes))
     })())
 }
 
-pub fn fetch(cwd: &Path, task: &Task, args: &FetchArgs) -> Outcome {
+pub fn fetch(cwd: &Path, files: &Files, args: &FetchArgs) -> Outcome {
+    let task = files.task();
     Outcome::from_result((|| {
         // Links and counts must be fresh; the reply is kept for later.
         let libs = libraries(cwd, Cached::Refresh)?;
@@ -300,7 +302,7 @@ pub fn fetch(cwd: &Path, task: &Task, args: &FetchArgs) -> Outcome {
             .with_context(|| format!("cannot make {}", directory.display()))?;
         let read: Vec<&Path> = libs.read.iter().map(PathBuf::as_path).collect();
         let mut notes = libs.notes.clone();
-        let mut files = Vec::new();
+        let mut downloaded = Vec::new();
         for (file, name) in chosen.iter().zip(library::file_names(&chosen)) {
             let path = directory.join(&name);
             let replaced = path.exists();
@@ -311,7 +313,7 @@ pub fn fetch(cwd: &Path, task: &Task, args: &FetchArgs) -> Outcome {
                 Ok(bytes) => bytes,
                 // What was written stays, and its notes with the error.
                 Err(e) => {
-                    if created && files.is_empty() {
+                    if created && downloaded.is_empty() {
                         let _ = fs::remove_dir(&directory);
                     }
                     return Ok(Outcome::error(1, format!("slicecraft: {e:#}\n")).after(&notes));
@@ -326,7 +328,7 @@ pub fn fetch(cwd: &Path, task: &Task, args: &FetchArgs) -> Outcome {
                     file.size.unwrap_or_default()
                 );
             }
-            files.push(FetchedFile {
+            downloaded.push(FetchedFile {
                 name: file.name.clone(),
                 path: path.display().to_string(),
                 bytes,
@@ -337,9 +339,9 @@ pub fn fetch(cwd: &Path, task: &Task, args: &FetchArgs) -> Outcome {
         let report = FetchReport {
             directory: directory.display().to_string(),
             model,
-            files,
+            files: downloaded,
         };
-        Outcome::report(&report, args.format.is_json(), || {
+        let outcome = files.report(&report, args.format.is_json(), || {
             let mut out = model_text(&report.model);
             for f in &report.files {
                 let reads = if f.readable {
@@ -350,8 +352,8 @@ pub fn fetch(cwd: &Path, task: &Task, args: &FetchArgs) -> Outcome {
                 out += &format!("  {}{}{reads}\n", f.path, size_text(Some(f.bytes)));
             }
             out
-        })
-        .map(|o| o.after(&notes))
+        })?;
+        Ok(outcome.after(&notes))
     })())
 }
 

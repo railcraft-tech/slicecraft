@@ -822,8 +822,8 @@ fn report_text(r: &ProjectReport) -> String {
     out
 }
 
-fn deliver(r: &ProjectReport, json: bool, notes: &str) -> Result<Outcome> {
-    Ok(Outcome::report(r, json, || report_text(r))?.after(notes))
+fn deliver(files: &Files, r: &ProjectReport, json: bool, notes: &str) -> Result<Outcome> {
+    Ok(files.report(r, json, || report_text(r))?.after(notes))
 }
 
 /// Read the parts a part spec names, in plate coordinates.
@@ -1190,7 +1190,7 @@ pub fn project(cwd: &Path, files: &Files, args: &ProjectArgs) -> Outcome {
         let mut r = report(&project, &machine, warnings, files.task())?;
         r.settings_source = Some(source);
         let note = files.write(cwd, project, &output, Compression::Normal)?;
-        deliver(&r, args.format.is_json(), &note)
+        deliver(files, &r, args.format.is_json(), &note)
     })())
 }
 
@@ -1302,7 +1302,7 @@ pub fn settings_cmd(cwd: &Path, files: &Files, args: &SettingsArgs) -> Outcome {
         let mut r = report(&project, &machine, warnings, files.task())?;
         r.settings_source = Some(source);
         let note = files.write(cwd, project, output, Compression::Normal)?;
-        deliver(&r, args.format.is_json(), &note)
+        deliver(files, &r, args.format.is_json(), &note)
     })())
 }
 
@@ -1331,7 +1331,7 @@ pub fn info(cwd: &Path, files: &Files, args: &InfoArgs) -> Outcome {
             let b = orca::config(&other)?.unwrap_or_default();
             r.diff = Some(settings::diff(&a, &b));
         }
-        deliver(&r, args.format.is_json(), "")
+        deliver(files, &r, args.format.is_json(), "")
     })())
 }
 
@@ -1462,7 +1462,7 @@ pub fn edit(cwd: &Path, files: &Files, args: &EditArgs) -> Outcome {
             "{}{note}",
             done.iter().map(|d| format!("{d}\n")).collect::<String>()
         );
-        deliver(&r, args.format.is_json(), &notes)
+        deliver(files, &r, args.format.is_json(), &notes)
     })())
 }
 
@@ -1580,7 +1580,9 @@ pub fn paint(cwd: &Path, files: &Files, args: &PaintArgs) -> Outcome {
             r.warnings.push(m);
         }
         let note = files.write(cwd, project, &args.output, Compression::Normal)?;
-        Ok(Outcome::report(&r, args.format.is_json(), || paint_text(&r))?.after(&note))
+        Ok(files
+            .report(&r, args.format.is_json(), || paint_text(&r))?
+            .after(&note))
     })())
 }
 
@@ -1764,7 +1766,7 @@ pub fn slice(cwd: &Path, files: &Files, args: &SliceArgs) -> Outcome {
             slots,
             warnings,
         };
-        let outcome = Outcome::report(&r, args.format.is_json(), || slice_text(&r))?;
+        let outcome = files.report(&r, args.format.is_json(), || slice_text(&r))?;
         Ok(outcome.after(&written(&output, replaced)))
     })())
 }

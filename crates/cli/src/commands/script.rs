@@ -9,6 +9,7 @@ use serde::Deserialize;
 use slicecraft_application::task::Task;
 
 use super::args::OutputFormat;
+use super::files::Files;
 use super::load_config;
 use super::output::{place, Frontend, Outcome};
 use crate::script;
@@ -139,7 +140,7 @@ pub fn run(cwd: &Path, args: &RunArgs, frontend: Frontend, task: &Task) -> Outco
     }
 }
 
-pub fn list(cwd: &Path, args: &ListArgs) -> Outcome {
+pub fn list(cwd: &Path, files: &Files, args: &ListArgs) -> Outcome {
     Outcome::from_result((|| {
         let config = load_config(cwd)?;
         let scripts: Vec<ScriptEntry> = config
@@ -151,7 +152,7 @@ pub fn list(cwd: &Path, args: &ListArgs) -> Outcome {
                 description: s.description.clone(),
             })
             .collect();
-        Outcome::report(&scripts, args.format.is_json(), || {
+        files.report(&scripts, args.format.is_json(), || {
             if scripts.is_empty() {
                 return "no scripts under scripts in slicecraft.yaml\n".into();
             }
@@ -168,7 +169,7 @@ pub fn api(_cwd: &Path, args: &ApiArgs) -> Outcome {
     Outcome::from_result(script::describe(args.object.as_deref()))
 }
 
-pub fn reference(cwd: &Path, args: &ReferenceArgs) -> Outcome {
+pub fn reference(cwd: &Path, files: &Files, args: &ReferenceArgs) -> Outcome {
     Outcome::from_result((|| {
         if args.all && args.object.is_some() {
             bail!("object names one entry, all prints every one: give one of them");
@@ -177,7 +178,7 @@ pub fn reference(cwd: &Path, args: &ReferenceArgs) -> Outcome {
         if args.object.is_none() && !args.all {
             reference = script::reference::index(reference);
         }
-        Outcome::report(&reference, args.format.is_json(), || {
+        files.report(&reference, args.format.is_json(), || {
             script::reference::markdown(&reference)
         })
     })())
