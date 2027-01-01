@@ -250,7 +250,7 @@ impl Session {
             return Ok(());
         }
         let fail = |err: String| runtime(err, Position::NONE);
-        let product = match convert::emitted(value).map_err(fail)? {
+        let product = match convert::emitted(value, self.frontend).map_err(fail)? {
             Product::Nothing => return Ok(()),
             Product::File { mut artifact, .. } => {
                 self.charge(artifact.bytes.len()).map_err(fail)?;

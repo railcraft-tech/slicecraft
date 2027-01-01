@@ -8,6 +8,7 @@ use serde::Deserialize;
 use slicecraft_domain::printer::{PrinterKind, Source};
 
 use super::args::OutputFormat;
+use super::files::Files;
 use super::load_config;
 use super::output::Outcome;
 
@@ -39,11 +40,11 @@ fn from(source: Source) -> &'static str {
     }
 }
 
-pub fn list(cwd: &Path, args: &ListArgs) -> Outcome {
+pub fn list(cwd: &Path, files: &Files, args: &ListArgs) -> Outcome {
     Outcome::from_result((|| -> Result<Outcome> {
         let config = load_config(cwd)?;
         let all = config.printers.all();
-        Outcome::report(&all, args.format.is_json(), || {
+        files.report(&all, args.format.is_json(), || {
             all.iter()
                 .map(|p| {
                     let kind = match &p.kind {
@@ -75,11 +76,11 @@ pub fn list(cwd: &Path, args: &ListArgs) -> Outcome {
     })())
 }
 
-pub fn show(cwd: &Path, args: &ShowArgs) -> Outcome {
+pub fn show(cwd: &Path, files: &Files, args: &ShowArgs) -> Outcome {
     Outcome::from_result((|| -> Result<Outcome> {
         let config = load_config(cwd)?;
         let p = config.printers.find(&args.id).map_err(anyhow::Error::msg)?;
-        Outcome::report(p, args.format.is_json(), || {
+        files.report(p, args.format.is_json(), || {
             let mut out = format!("{} {} ({}){}\n", p.vendor, p.model, p.id, from(p.source));
             match &p.kind {
                 PrinterKind::Resin(m) => {

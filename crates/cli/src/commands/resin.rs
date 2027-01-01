@@ -484,7 +484,7 @@ pub fn slice(cwd: &Path, files: &Files, args: &SliceArgs) -> Outcome {
             slicing_seconds: (elapsed * 100.0).round() / 100.0,
             supports: support_report.clone(),
         };
-        let outcome = Outcome::report(&report, args.format.is_json(), || {
+        let outcome = files.report(&report, args.format.is_json(), || {
             format!(
                 "{} for {} {}\n{}{}sliced in {:.2} s\n",
                 format.extension().to_uppercase(),
@@ -675,7 +675,7 @@ pub fn islands(cwd: &Path, files: &Files, args: &IslandsArgs) -> Outcome {
         };
         let r = usecase::islands::islands(&[&mesh], &how)?.largest_first(500);
         let big = r.counted();
-        Outcome::report(&r, args.format.is_json(), || {
+        files.report(&r, args.format.is_json(), || {
             let mut out = format!(
                 "{} island(s) in {} layers of {} mm at {} mm pixels; {big} with {} mm³ or more hanging on them (listed first)\n",
                 r.count, r.layers, r.layer_height, r.pixel_mm, usecase::islands::MIN_VOLUME
@@ -744,10 +744,11 @@ pub fn supports(cwd: &Path, files: &Files, args: &SupportsArgs) -> Outcome {
             &args.output,
             super::files::Compression::Normal,
         )?;
-        Ok(Outcome::report(&r, args.format.is_json(), || {
-            format!("{}{fit}", supports_text(&r))
-        })?
-        .after(&note))
+        Ok(files
+            .report(&r, args.format.is_json(), || {
+                format!("{}{fit}", supports_text(&r))
+            })?
+            .after(&note))
     })())
 }
 
@@ -1028,10 +1029,11 @@ pub fn project(cwd: &Path, files: &Files, args: &ProjectArgs) -> Outcome {
             settings,
             warnings,
         };
-        Ok(Outcome::report(&report, args.format.is_json(), || {
-            project_text(&report, &format!("{} {}", printer.vendor, printer.model))
-        })?
-        .after(&notes))
+        Ok(files
+            .report(&report, args.format.is_json(), || {
+                project_text(&report, &format!("{} {}", printer.vendor, printer.model))
+            })?
+            .after(&notes))
     })())
 }
 
@@ -1087,7 +1089,7 @@ fn info_text(info: &SliceInfo, layers: bool) -> String {
     out
 }
 
-pub fn info(cwd: &Path, args: &InfoArgs) -> Outcome {
+pub fn info(cwd: &Path, files: &Files, args: &InfoArgs) -> Outcome {
     Outcome::from_result((|| {
         let reader = ResinFileStore.open(&place(cwd, &args.input))?;
         let info = reader.info().clone();
@@ -1096,7 +1098,7 @@ pub fn info(cwd: &Path, args: &InfoArgs) -> Outcome {
             layer_count: info.layers.len(),
             layers: args.layers.then(|| info.layers.clone()),
         };
-        Outcome::report(&report, args.format.is_json(), || {
+        files.report(&report, args.format.is_json(), || {
             info_text(&info, args.layers)
         })
     })())
@@ -1285,7 +1287,7 @@ pub fn edit(cwd: &Path, files: &Files, args: &EditArgs) -> Outcome {
             files.task(),
         )?;
         let elapsed = started.elapsed().as_secs_f64();
-        let outcome = Outcome::report(&summary, args.format.is_json(), || {
+        let outcome = files.report(&summary, args.format.is_json(), || {
             format!("{}rewritten in {:.2} s\n", summary_text(&summary), elapsed)
         })?;
         Ok(outcome.after(&written(&output, replaced)))
@@ -1313,13 +1315,13 @@ pub fn setting_help() -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-pub fn settings_list(cwd: &Path, args: &SettingsArgs) -> Outcome {
+pub fn settings_list(cwd: &Path, files: &Files, args: &SettingsArgs) -> Outcome {
     Outcome::from_result((|| {
         let config = load_config(cwd)?;
         let (printer, machine) = resin_printer(&config, args.printer.as_deref())?;
         let s = settings(&machine, &config, &[])?;
         let value = serde_json::to_value(&s)?;
-        Outcome::report(&s, args.format.is_json(), || {
+        files.report(&s, args.format.is_json(), || {
             let mut out = format!(
                 "{} {} settings (printer defaults, then slicecraft.yaml)\n",
                 printer.vendor, printer.model

@@ -291,7 +291,7 @@ pub fn info(cwd: &Path, files: &Files, args: &InfoArgs) -> Outcome {
         } else if args.cavity_resolution.is_some() || args.min_cavity.is_some() {
             bail!("cavity_resolution and min_cavity need cavities: true");
         }
-        Outcome::report(&report, args.format.is_json(), || {
+        files.report(&report, args.format.is_json(), || {
             mesh::report_text(&report)
         })
     })())
@@ -330,10 +330,11 @@ fn written_size(
 ) -> Result<Outcome> {
     let report = mesh::size(&project.package.scene.outline(), None);
     let note = files.write(cwd, project, output, Compression::Normal)?;
-    Ok(Outcome::report(&report, format.is_json(), || {
-        mesh::size_text(&report, &title(output))
-    })?
-    .after(&format!("{note}{warnings}")))
+    Ok(files
+        .report(&report, format.is_json(), || {
+            mesh::size_text(&report, &title(output))
+        })?
+        .after(&format!("{note}{warnings}")))
 }
 
 /// What a model was made for: a slicer project's printer model and preset.
@@ -403,7 +404,7 @@ pub fn size(cwd: &Path, files: &Files, args: &SizeArgs) -> Outcome {
             },
         )?;
         let report = mesh::size(&read.outline, Some(&printer));
-        Outcome::report(&report, args.format.is_json(), || {
+        files.report(&report, args.format.is_json(), || {
             mesh::size_text(&report, &title(&args.input))
         })
     })())
@@ -562,10 +563,11 @@ pub fn scale(cwd: &Path, files: &Files, args: &ScaleArgs) -> Outcome {
             warnings,
         };
         let note = files.write_transformed(cwd, model, &args.output, Compression::Normal)?;
-        Ok(Outcome::report(&report, args.format.is_json(), || {
-            mesh::scale_text(&report, &title(&args.output))
-        })?
-        .after(&note))
+        Ok(files
+            .report(&report, args.format.is_json(), || {
+                mesh::scale_text(&report, &title(&args.output))
+            })?
+            .after(&note))
     })())
 }
 
@@ -797,11 +799,10 @@ mod tests {
         }
     }
 
-    fn value(o: &Outcome) -> serde_json::Value {
-        match &o.product {
-            super::super::output::Product::Data { value, .. } => value.clone(),
-            other => panic!("{other:?} ({})", o.notes),
-        }
+    fn value(o: Outcome) -> serde_json::Value {
+        let out = o.deliver(super::super::output::Frontend::Cli);
+        serde_json::from_str(&out.stdout)
+            .unwrap_or_else(|err| panic!("{err}: {} ({})", out.stdout, out.stderr))
     }
 
     fn two_objects() -> slicecraft_formats::orca::Project {
@@ -837,7 +838,7 @@ mod tests {
         args.target = vec!["Spod".into()];
         let o = scale(&dir, &Files::DISK, &args);
         assert_eq!(o.code, 0, "{}", o.notes);
-        let v = value(&o);
+        let v = value(o);
         assert_eq!(
             v["scaled"][0]["after"],
             serde_json::json!([120.0, 60.0, 30.0])
@@ -856,7 +857,7 @@ mod tests {
                 format: OutputFormat::Json,
             },
         );
-        let v = value(&size);
+        let v = value(size);
         assert_eq!(v["objects"][0]["scale"], serde_json::json!([3.0, 3.0, 3.0]));
         assert_eq!(v["fit"]["printer"], "centauri-carbon-2");
     }

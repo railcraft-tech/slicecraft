@@ -89,12 +89,9 @@ fn open(path: &Path) -> Result<BufReader<File>> {
 pub fn islands(cwd: &Path, files: &Files, args: &IslandsArgs) -> Outcome {
     Outcome::from_result((|| {
         let input = place(cwd, &args.input);
-        let mut report = find_islands(&mut open(&input)?, threads(None), files.task())
+        let report = find_islands(&mut open(&input)?, threads(None), args.limit, files.task())
             .with_context(|| format!("cannot check {}", input.display()))?;
-        if let Some(limit) = args.limit {
-            report.islands.truncate(limit);
-        }
-        Outcome::report(&report, args.format.is_json(), || {
+        files.report(&report, args.format.is_json(), || {
             islands_text(&report, &args.input)
         })
     })())
@@ -175,13 +172,9 @@ pub fn layer(cwd: &Path, files: &Files, args: &LayerArgs) -> Outcome {
             .map_or("layer".into(), |s| s.to_string_lossy().into_owned());
         let name = format!("{stem}-layer-{}.png", report.index);
         let target = Target::guarded(cwd, args.output.as_deref(), &name, &[&input])?;
-        Ok(
-            Outcome::report(&report, args.format.is_json(), || text(&report))?.with_picture(
-                name,
-                preview_png(&picture)?,
-                target,
-            ),
-        )
+        Ok(files
+            .report(&report, args.format.is_json(), || text(&report))?
+            .with_picture(name, preview_png(&picture)?, target))
     })())
 }
 

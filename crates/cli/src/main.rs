@@ -197,14 +197,14 @@ fn main() {
             Err(err) => Outcome::error(1, format!("slicecraft: mcp: {err:#}\n")),
         },
         Command::Printers { kind } => match kind {
-            PrintersKind::List(a) => printers::list(&cwd, &a),
-            PrintersKind::Show(a) => printers::show(&cwd, &a),
+            PrintersKind::List(a) => printers::list(&cwd, &files, &a),
+            PrintersKind::Show(a) => printers::show(&cwd, &files, &a),
         },
         Command::Library { kind } => match kind {
-            LibraryKind::Providers(a) => library::providers(&cwd, &a),
-            LibraryKind::Search(a) => library::search(&cwd, &a),
-            LibraryKind::Files(a) => library::files(&cwd, &a),
-            LibraryKind::Fetch(a) => library::fetch(&cwd, files.task(), &a),
+            LibraryKind::Providers(a) => library::providers(&cwd, &files, &a),
+            LibraryKind::Search(a) => library::search(&cwd, &files, &a),
+            LibraryKind::Files(a) => library::files(&cwd, &files, &a),
+            LibraryKind::Fetch(a) => library::fetch(&cwd, &files, &a),
         },
         Command::Mesh { kind } => match kind {
             MeshKind::Info(a) => mesh::info(&cwd, &files, &a),
@@ -216,11 +216,11 @@ fn main() {
         },
         Command::Resin { kind } => match kind {
             ResinKind::Slice(a) => resin::slice(&cwd, &files, &a),
-            ResinKind::Info(a) => resin::info(&cwd, &a),
+            ResinKind::Info(a) => resin::info(&cwd, &files, &a),
             ResinKind::Layer(a) => resin::layer(&cwd, &a),
             ResinKind::Preview(a) => resin::preview(&cwd, &a),
             ResinKind::Edit(a) => resin::edit(&cwd, &files, &a),
-            ResinKind::Settings(a) => resin::settings_list(&cwd, &a),
+            ResinKind::Settings(a) => resin::settings_list(&cwd, &files, &a),
             ResinKind::Islands(a) => resin::islands(&cwd, &files, &a),
             ResinKind::Supports(a) => resin::supports(&cwd, &files, &a),
             ResinKind::Project(a) => resin::project(&cwd, &files, &a),
@@ -240,9 +240,9 @@ fn main() {
         },
         Command::Script { kind } => match kind {
             ScriptKind::Run(a) => script_cmd::run(&cwd, &a, Frontend::Cli, files.task()),
-            ScriptKind::List(a) => script_cmd::list(&cwd, &a),
+            ScriptKind::List(a) => script_cmd::list(&cwd, &files, &a),
             ScriptKind::Api(a) => script_cmd::api(&cwd, &a),
-            ScriptKind::Reference(a) => script_cmd::reference(&cwd, &a),
+            ScriptKind::Reference(a) => script_cmd::reference(&cwd, &files, &a),
         },
         Command::Skills { kind } => match kind {
             SkillsKind::Install(a) => skills::install(&cwd, &a),

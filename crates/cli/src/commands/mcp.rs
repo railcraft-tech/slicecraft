@@ -109,7 +109,7 @@ impl ServerHandler for Server {
         };
         let result = tokio::task::spawn_blocking(move || {
             let output = match task.check() {
-                Ok(()) => run(&args, &Files::DISK.for_task(task)).deliver(Frontend::Mcp),
+                Ok(()) => run(&args, &Files::MCP.for_task(task)).deliver(Frontend::Mcp),
                 Err(err) => CommandOutput::error(1, format!("slicecraft: {err}\n")),
             };
             tool_result(output)

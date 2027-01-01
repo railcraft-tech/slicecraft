@@ -24,7 +24,7 @@ use slicecraft_formats::outline::OutlineFile;
 use slicecraft_formats::threemf::Layout;
 use slicecraft_formats::threemf::Reuse;
 
-use super::output::{place, refuse_overwrite, written};
+use super::output::{place, refuse_overwrite, written, Frontend, Outcome, ReportTarget};
 
 /// The prefix of a memory project's name.
 pub const MEM: &str = "mem:";
@@ -227,12 +227,13 @@ pub fn memory_name(path: &Path) -> Option<&str> {
 }
 
 /// Reads and writes projects and meshes: files, and in a script run, memory.
-/// It also carries the caller's [`Task`]: whether to stop, and who hears
-/// progress.
+/// It carries the caller's [`Task`] for cancellation and progress, and
+/// the report target for this call.
 #[derive(Clone)]
 pub struct Files<'a> {
     memory: Option<&'a Memory>,
     task: Task,
+    reports: ReportTarget,
 }
 
 impl<'a> Files<'a> {
@@ -241,12 +242,19 @@ impl<'a> Files<'a> {
     pub const DISK: Files<'static> = Files {
         memory: None,
         task: Task::FREE,
+        reports: ReportTarget::Display(Frontend::Cli),
+    };
+
+    pub const MCP: Files<'static> = Files {
+        reports: ReportTarget::Display(Frontend::Mcp),
+        ..Self::DISK
     };
 
     pub fn with_memory(memory: &'a Memory) -> Self {
         Self {
             memory: Some(memory),
             task: Task::FREE,
+            reports: ReportTarget::Script,
         }
     }
 
@@ -260,6 +268,15 @@ impl<'a> Files<'a> {
     /// progress.
     pub fn task(&self) -> &Task {
         &self.task
+    }
+
+    pub fn report(
+        &self,
+        data: &impl serde::Serialize,
+        json: bool,
+        human: impl FnOnce() -> String,
+    ) -> Result<Outcome> {
+        self.reports.report(data, json, human)
     }
 
     fn name<'p>(&self, path: &'p Path) -> Result<Option<&'p str>> {

@@ -212,7 +212,7 @@ fn registry() -> Vec<Tool> {
             read_only: true,
             returns: Returns::Data(data::<Vec<slicecraft_domain::printer::Printer>>),
             input_schema: schema(json!({"format": format_property()}), &[]),
-            run: |cwd, _, args: printers::ListArgs| printers::list(cwd, &args),
+            run: |cwd, files, args: printers::ListArgs| printers::list(cwd, files, &args),
         },
         tool! {
             name: "printers_show",
@@ -226,7 +226,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["id"],
             ),
-            run: |cwd, _, args: printers::ShowArgs| printers::show(cwd, &args),
+            run: |cwd, files, args: printers::ShowArgs| printers::show(cwd, files, &args),
         },
         tool! {
             name: "library_providers",
@@ -234,7 +234,7 @@ fn registry() -> Vec<Tool> {
             read_only: true,
             returns: Returns::Data(data::<Vec<slicecraft_application::library::ProviderReport>>),
             input_schema: schema(json!({"format": format_property()}), &[]),
-            run: |cwd, _, args: library::ProvidersArgs| library::providers(cwd, &args),
+            run: |cwd, files, args: library::ProvidersArgs| library::providers(cwd, files, &args),
         },
         tool! {
             name: "library_search",
@@ -251,7 +251,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["query"],
             ),
-            run: |cwd, _, args: library::SearchArgs| library::search(cwd, &args),
+            run: |cwd, files, args: library::SearchArgs| library::search(cwd, files, &args),
         },
         tool! {
             name: "library_files",
@@ -267,7 +267,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["model"],
             ),
-            run: |cwd, _, args: library::FilesArgs| library::files(cwd, &args),
+            run: |cwd, files, args: library::FilesArgs| library::files(cwd, files, &args),
         },
         tool! {
             name: "library_fetch",
@@ -284,7 +284,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["model"],
             ),
-            run: |cwd, files, args: library::FetchArgs| library::fetch(cwd, files.task(), &args),
+            run: |cwd, files, args: library::FetchArgs| library::fetch(cwd, files, &args),
         },
         tool! {
             name: "mesh_info",
@@ -321,7 +321,7 @@ fn registry() -> Vec<Tool> {
         },
         tool! {
             name: "mesh_scale",
-            description: "Resize a model or selected objects and parts while preserving paint and bed contact. Refuses whole-model resizing with resin supports.",
+            description: "Resize a model, objects or parts while preserving paint. Give exactly one of scale, width, depth, height, longest or fit. Whole models default to a bottom pivot. Whole-model resizing rejects resin supports.",
             read_only: false,
             returns: Returns::Data(data::<slicecraft_application::mesh::ScaleReport>),
             input_schema: schema(
@@ -500,7 +500,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &["input"],
             ),
-            run: |cwd, _, args: resin::InfoArgs| resin::info(cwd, &args),
+            run: |cwd, files, args: resin::InfoArgs| resin::info(cwd, files, &args),
         },
         tool! {
             name: "resin_layer",
@@ -564,11 +564,11 @@ fn registry() -> Vec<Tool> {
                 }),
                 &[],
             ),
-            run: |cwd, _, args: resin::SettingsArgs| resin::settings_list(cwd, &args),
+            run: |cwd, files, args: resin::SettingsArgs| resin::settings_list(cwd, files, &args),
         },
         tool! {
             name: "fdm_project",
-            description: "Build an OrcaSlicer/ElegooSlicer 3MF, arranging whole objects and preserving existing parts, slots and overrides. Settings precedence: template, input project, stock presets.",
+            description: "Build an OrcaSlicer/ElegooSlicer 3MF, arranging objects and preserving parts, slots and overrides. Use a template, or pick stock presets with nozzle or process. Otherwise keep settings from exactly one configured input, falling back to stock.",
             read_only: false,
             returns: Returns::Data(data::<fdm::ProjectReport>),
             input_schema: schema(
@@ -819,7 +819,7 @@ fn registry() -> Vec<Tool> {
             read_only: true,
             returns: Returns::Data(data::<Vec<script::ScriptEntry>>),
             input_schema: schema(json!({"format": format_property()}), &[]),
-            run: |cwd, _, args: script::ListArgs| script::list(cwd, &args),
+            run: |cwd, files, args: script::ListArgs| script::list(cwd, files, &args),
         },
         tool! {
             name: "script_api",
@@ -846,7 +846,7 @@ fn registry() -> Vec<Tool> {
                 }),
                 &[],
             ),
-            run: |cwd, _, args: script::ReferenceArgs| script::reference(cwd, &args),
+            run: |cwd, files, args: script::ReferenceArgs| script::reference(cwd, files, &args),
         },
         tool! {
             name: "skills_install",
@@ -1179,7 +1179,7 @@ pub(crate) mod tests {
         let out = (tool.run)(
             &json!({"cwd": &*dir, "input": "settings.3mf", "output": "vase.3mf",
                 "set": ["spiral_mode=1", "nozzle_temperature=215"], "supports": "off"}),
-            &super::Files::DISK,
+            &super::Files::MCP,
         )
         .deliver(super::output::Frontend::Mcp);
         assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
@@ -1337,7 +1337,7 @@ pub(crate) mod tests {
             if (tool.fields)().contains(&"format") {
                 args.insert("format".into(), json!("json"));
             }
-            let out = (tool.run)(&Value::Object(args), &super::Files::DISK)
+            let out = (tool.run)(&Value::Object(args), &super::Files::MCP)
                 .deliver(super::output::Frontend::Mcp);
             assert_eq!(out.code, 0, "{name}: {}{}", out.stdout, out.stderr);
             if let super::Returns::Data(schema) | super::Returns::Pictured(schema) = tool.returns {
@@ -1389,7 +1389,7 @@ resin:
             let mut args = args.as_object().unwrap().clone();
             args.insert("cwd".into(), json!(&*dir));
             args.insert("format".into(), json!("json"));
-            let out = (tool.run)(&Value::Object(args), &super::Files::DISK)
+            let out = (tool.run)(&Value::Object(args), &super::Files::MCP)
                 .deliver(super::output::Frontend::Mcp);
             assert_eq!(out.code, 0, "{name}: {}", out.stderr);
             serde_json::from_str::<Value>(&out.stdout).unwrap()
@@ -1452,7 +1452,7 @@ fdm:
             let tool = tools().iter().find(|t| t.name == name).unwrap();
             let mut args = args.as_object().unwrap().clone();
             args.insert("cwd".into(), json!(&*dir));
-            let out = (tool.run)(&Value::Object(args), &super::Files::DISK)
+            let out = (tool.run)(&Value::Object(args), &super::Files::MCP)
                 .deliver(super::output::Frontend::Mcp);
             assert_eq!(out.code, 0, "{name}: {}", out.stderr);
             out.stdout
@@ -1515,7 +1515,7 @@ fdm:
             let mut args = args.as_object().unwrap().clone();
             args.insert("cwd".into(), json!(&*dir));
             args.insert("format".into(), json!("json"));
-            (tool.run)(&Value::Object(args), &super::Files::DISK)
+            (tool.run)(&Value::Object(args), &super::Files::MCP)
                 .deliver(super::output::Frontend::Mcp)
         };
 
